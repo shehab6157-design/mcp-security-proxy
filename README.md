@@ -1,32 +1,32 @@
 # MCP Security Proxy
 
-A personal, on-demand red/blue/purple-team lab project. It logs every tool call an
+A personal, on-demand red, blue and purple team lab project. It logs every tool call an
 AI agent makes through an MCP proxy, baselines each agent's normal behavior, flags
 anomalies, runs a lab-scoped red-team simulation against that baseline, scores
 blue's detection rate, and narrates the whole run to Telegram.
 
-Not a daemon. Nothing here runs 24/7 — it's triggered by a CLI command or a cron
+Not a daemon. Nothing here runs all the time. It's triggered by a CLI command or a cron
 job, does one run, and exits. Targets are restricted to self-owned lab VMs only,
 never external systems.
 
 ## Why
 
-Most anomaly detection assumes the actor being profiled is a human on a network —
+Most anomaly detection assumes the actor being profiled is a human on a network:
 peers, off-hours logins, transfer volume. This project applies the same behavioral
 baselining technique to a different actor: an AI agent's MCP tool calls. An agent
 that suddenly calls a tool it's never touched, at an hour it's never active, with a
 payload far outside its normal size, or with a burst of distinct tools in one
-window looks a lot like lateral movement looks on a network — so the same detection
+window looks a lot like lateral movement looks on a network, so the same detection
 approach generalizes to it.
 
 It's built on top of a prior project, [`lateral-movement-detector`](https://github.com/shehab6157-design/lateral-movement-detector),
-which tested this baselining approach (per-device peer/hours/volume/fan-out baselines,
-4 signal types) and flagged 5/5 attack flows with 0 false positives on synthetic traffic
+which tested this baselining approach (per-device baselines of peers, hours, volume and fan-out,
+4 signal types) and flagged 5 of 5 attack flows with 0 false positives on synthetic traffic
 with a simulated lateral-movement attack, plus first real captures between lab VMs.
 That project later grew into [APIS](https://github.com/shehab6157-design/apis-lateral-movement-detector),
 tested on the public LANL dataset. This project ports the same detector logic
-(`baseline.py` / `detector.py`) onto a new data source — an MCP call log instead of
-a traffic capture — rather than starting the detection approach from scratch.
+(`baseline.py` and `detector.py`) onto a new data source, an MCP call log instead of
+a traffic capture, rather than starting the detection approach from scratch.
 
 ## Architecture
 
@@ -96,9 +96,9 @@ run summary
 Every log (`logs/calls.jsonl`, `logs/red_runs.jsonl`, `logs/purple_runs.jsonl`) is
 append-only and hash-chained: each entry embeds the SHA-256 hash of the previous
 entry, so editing or deleting a prior line breaks the chain for everything after
-it. `proxy/audit_log.py` and `red/run_log.py` / `purple/scoreboard.py` are
+it. `proxy/audit_log.py`, `red/run_log.py` and `purple/scoreboard.py` are
 independent implementations of the same pattern rather than shared code, on
-purpose — different domain fields, low duplication cost, avoids coupling logs that
+purpose: different domain fields, low duplication cost, and no coupling between logs that
 evolve separately.
 
 ## Components
@@ -106,15 +106,15 @@ evolve separately.
 | Package    | Role |
 |------------|------|
 | `proxy/`   | Stdio MCP proxy. Sits between the agent and a real downstream MCP server, forwards every call, writes a hash-chained audit entry (`trace_id`, UTC timestamp, `agent_id`, `tool_name`, `target_resource`, `payload_size`, `reasoning_summary`) for each one. |
-| `detector/`| Learns a per-agent baseline (known tools, active hours, avg/std payload size, avg/std fan-out per time window) from the call log, then flags calls that deviate. Single signal → `observation` (logged only); 2+ correlated signals → `alert`. |
-| `detector/suppression.py` | Checks anomalies against `config/known_jobs.yaml` — documented recurring legitimate patterns (agent + tool + hour window + payload range). Matched signals become `suppressed`, not silently dropped — the output still shows what was suppressed and by which job. |
-| `red/`     | Lab-scoped red-team simulation. `scope.py` is a fail-closed allowlist loader (missing/empty/wildcard scope = no targets, ever); `executor.py`'s base class re-checks scope itself before any technique runs, so even a bug in the orchestrator can't get a live action dispatched out-of-scope; `MockExecutor` just reports what it would have done. |
-| `purple/`  | Runs a red-team round, injects the result into the *same* `logs/calls.jsonl` under an already-baselined agent identity (modeling "attacker compromised a trusted identity," not "attacker is a new identity"), runs the detector over the updated log, and scores the round as alert/observation/suppressed/missed. |
-| `trigger/` | The on-demand entrypoint (`trigger/run.py`) meant for a manual command or a cron job. Drives one purple round-trip and narrates each stage to Telegram (`trigger/telegram.py`, falls back to stdout if no bot token/chat ID is configured). `trigger/containment.py` produces a plain-text *recommendation* for alert-tier detections only — never a real action. |
+| `detector/`| Learns a per-agent baseline (known tools, active hours, average and spread of payload size, average and spread of fan-out per time window) from the call log, then flags calls that deviate. A single signal becomes an `observation` (logged only); two or more correlated signals become an `alert`. |
+| `detector/suppression.py` | Checks anomalies against `config/known_jobs.yaml`, the documented recurring legitimate patterns (agent, tool, hour window and payload range). Matched signals become `suppressed`, not silently dropped: the output still shows what was suppressed and by which job. |
+| `red/`     | Lab-scoped red-team simulation. `scope.py` is a fail-closed allowlist loader (a missing, empty or wildcard scope means no targets, ever); `executor.py`'s base class re-checks scope itself before any technique runs, so even a bug in the orchestrator can't get a live action dispatched out-of-scope; `MockExecutor` just reports what it would have done. |
+| `purple/`  | Runs a red-team round, injects the result into the *same* `logs/calls.jsonl` under an already-baselined agent identity (modeling "attacker compromised a trusted identity," not "attacker is a new identity"), runs the detector over the updated log, and scores the round as alert, observation, suppressed or missed. |
+| `trigger/` | The on-demand entrypoint (`trigger/run.py`) meant for a manual command or a cron job. Drives one purple round-trip and narrates each stage to Telegram (`trigger/telegram.py`, falls back to stdout if no bot token or chat ID is configured). `trigger/containment.py` produces a plain-text *recommendation* for alert-tier detections only, never a real action. |
 
 ## Running it
 
-Requires Python 3.12 and the packages in `requirements.txt` (a venv is expected —
+Requires Python 3.12 and the packages in `requirements.txt` (a venv is expected,
 see `PROJECT_SPEC.md`'s environment notes).
 
 ```bash
@@ -155,7 +155,7 @@ Prints alerts / observations / suppressed calls against `config/known_jobs.yaml`
 python3 -m red.orchestrator --runs 3
 ```
 
-**5. Run red + blue together and score detection:**
+**5. Run red and blue together and score detection:**
 
 ```bash
 python3 -m purple.orchestrator --rounds 5 --impersonate-agent dev-test-agent
@@ -171,8 +171,8 @@ cp .env.example .env   # fill in TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID, or leave
 python3 -m trigger.run --rounds 5 --impersonate-agent dev-test-agent
 ```
 
-Without Telegram credentials set, notifications print to stdout instead — the
-pipeline runs the same either way. For scheduled runs, add a cron entry, e.g.:
+Without Telegram credentials set, notifications print to stdout instead, and the
+pipeline runs the same either way. For scheduled runs, add a cron entry, for example:
 
 ```
 0 3 * * * cd /path/to/mcp-security-proxy && venv/bin/python3 -m trigger.run
@@ -186,80 +186,80 @@ itself:
 - **Live Caldera integration exists, but mock is still the default.**
   `red/executor.py` now includes `CalderaExecutor` alongside `MockExecutor`,
   launching real MITRE Caldera operations (Discovery adversary, atomic planner)
-  against a deployed agent — `red/orchestrator.py --executor caldera` opts in
+  against a deployed agent. `red/orchestrator.py --executor caldera` opts in
   (`MockExecutor` runs by default). This has been verified end-to-end: a real
-  operation against a real deployed agent, with actual `whoami`/`passwd` output
+  operation against a real deployed agent, with actual `whoami` and `passwd` output
   captured back through the same scope-gated path as the mock. The known
   constraint, flagged directly in `CalderaExecutor`'s docstring: Caldera targets
   an agent *group*, not an individual host, and this lab's scope
-  (`config/lab_scope.yaml`) has exactly one host mapped to one fixed group — if
+  (`config/lab_scope.yaml`) has exactly one host mapped to one fixed group. If
   the scope ever grows a second host on a different agent, `CalderaExecutor`
-  needs a real target→group lookup, which doesn't exist yet.
+  needs a real lookup from target to group, which doesn't exist yet.
 
 - **`target_resource` and `reasoning_summary` are best-effort heuristics, not
   ground truth.** MCP tool-call arguments are arbitrary JSON with no first-class
   "what resource is this touching" or "why" field. `proxy/extract.py` scans a
   fixed list of common argument key names (`path`, `url`, `host`, `command`, etc.)
-  for `target_resource`, falling back to the first argument key/value if none
+  for `target_resource`, falling back to the first argument key and value if none
   match. `reasoning_summary` only reflects real agent intent if the calling agent
   populates the non-standard `_meta.reasoning` field this proxy defines; otherwise
   it's a generated stub listing the argument keys. Both are documented in the code
-  as best-effort — the detector doesn't (and shouldn't) trust either one blindly.
+  as best-effort, and the detector doesn't (and shouldn't) trust either one blindly.
 
 - **Business-logic judgment isn't solved.** `config/known_jobs.yaml` suppression
   only handles patterns a human has explicitly documented in advance (specific
-  agent + tool + hour window + payload range). It does not, and isn't intended to,
-  make any general judgment about whether a novel action is legitimate — an
+  agent, tool, hour window and payload range). It does not, and isn't intended to,
+  make any general judgment about whether a novel action is legitimate. An
   unmatched anomaly is always left for human review, never auto-cleared.
 
 - **Detection has only been exercised against deliberately obvious anomalies.**
   Verification so far (per project history) has been things like a brand-new tool
-  name, an off-hours call, or a payload far outside normal range — synthetic and
+  name, an off-hours call, or a payload far outside normal range, synthetic and
   clearly outside the baseline. It has not been tested against a subtler or
   evasive adversary deliberately trying to blend into an agent's normal
-  tool-call pattern (e.g. staying inside known tools/hours/payload ranges while
+  tool-call pattern (for example staying inside known tools, hours and payload ranges while
   still doing something malicious, or slowly drifting a baseline over many
-  legitimate-looking calls before acting). The z-score/count-based signals here
+  legitimate-looking calls before acting). The z-score and count-based signals here
   are not adversarially hardened.
 
 - **Phase 7's `tools_jsd` drift threshold (0.15) is now calibrated, not guessed.**
   `detector/test_tools_drift_synthetic.py` adds the test the other three
-  thresholds already had: a synthetic agent whose read_file/list_dir usage mix
-  drifts from ~95%/5% to a near-total reversal (~7%/93%) over four weeks, while
+  thresholds already had: a synthetic agent whose read_file and list_dir usage mix
+  drifts from about 95% and 5% to a near-total reversal (about 7% and 93%) over four weeks, while
   staying inside known tools (no `NEW_TOOL`), a fixed hour set (no `OFF_PATTERN`),
   and a tool-independent payload distribution (no `PAYLOAD_OUTLIER`, and no
-  payload/fan-out/hours contribution to `BASELINE_DRIFT` — the mix shift is
+  payload, fan-out or hours contribution to `BASELINE_DRIFT`, so the mix shift is
   isolated on purpose). A stable-weeks sanity check (two training weeks, both
-  ~95/5 with ordinary day-to-day noise) measures the real `tools_jsd` noise floor
-  at **~0.001** — roughly 150x below the 0.15 threshold, a much wider margin than
-  `hours_jsd` has (0.4 vs. a measured floor of ~0.286, ~1.4x), because a skewed
+  about 95 and 5 with ordinary day-to-day noise) measures the real `tools_jsd` noise floor
+  at **about 0.001**, roughly 150 times below the 0.15 threshold, a much wider margin than
+  `hours_jsd` has (0.4 against a measured floor of about 0.286, about 1.4 times), because a skewed
   2-tool mix is inherently far less noisy week-to-week than a 24-bucket
   hour-of-day histogram. Confirmed 0.15 as-is rather than lowering it: it stays
-  silent through the early, still-ambiguous part of the drift (68.7%/31.3% mix →
-  `tools_jsd`=0.094) and fires once the composition has genuinely inverted past
-  its midpoint (49.7%/50.3% → 0.211), rising monotonically to 0.682 at full
-  reversal — the two failure modes (false-positiving on ordinary variation,
+  silent through the early, still-ambiguous part of the drift (a 68.7% and 31.3% mix gives
+  `tools_jsd` of 0.094) and fires once the composition has genuinely inverted past
+  its midpoint (a 49.7% and 50.3% mix gives 0.211), rising monotonically to 0.682 at full
+  reversal. The two failure modes (false-positiving on ordinary variation,
   missing a real composition change) both check out for this scenario. Caveat:
   the measured floor is specific to a skewed two-tool baseline like the one
   tested; an agent with a more balanced multi-tool mix (e.g. three tools each
-  used ~30–40% of the time) hasn't been measured and could plausibly have a
-  higher natural noise floor — that generalization remains untested.
+  used about 30 to 40% of the time) hasn't been measured and could plausibly have a
+  higher natural noise floor. That generalization remains untested.
 
 - Other explicit non-goals carried over from `PROJECT_SPEC.md`: no
-  least-privilege/access-control enforcement (`trigger/containment.py` only ever
+  least-privilege or access-control enforcement (`trigger/containment.py` only ever
   produces a human-facing recommendation, never a real action), and this isn't
   positioned as a competitor to commercial autonomous pentesting tools (XBOW,
-  Pentera, etc.) — it's a smaller, specialized portfolio project.
+  Pentera, etc.). It's a smaller, specialized portfolio project.
 
 ## Safety
 
 `red/scope.py` is the single source of truth for what the red-team engine is
-allowed to target (`config/lab_scope.yaml`). It fails closed — a missing, empty,
-or wildcard/CIDR scope file yields *no* in-scope targets, never "allow everything"
-— and matching is exact-string only. `red/executor.py`'s base class reloads and
+allowed to target (`config/lab_scope.yaml`). It fails closed: a missing, empty,
+or wildcard or CIDR scope file yields *no* in-scope targets, never "allow everything",
+and matching is exact-string only. `red/executor.py`'s base class reloads and
 re-checks this file itself before any technique runs, independent of whatever the
 orchestrator computed, so a planning bug upstream can't get a live action
 dispatched to something not on the list. This is process-level, convention-based
-scoping, not network-level enforcement — it stops this codebase from acting
-out-of-scope, but it is not a substitute for real firewall/segmentation around the
+scoping, not network-level enforcement. It stops this codebase from acting
+out-of-scope, but it is not a substitute for real firewall rules and segmentation around the
 lab VM(s) it targets.
