@@ -1,0 +1,24 @@
+{
+  "name": "mcp-security-proxy",
+  "version": "1.0.0",
+  "description": "A personal, on-demand red, blue and purple team lab project. It logs every tool call an AI agent makes through an MCP proxy, baselines each agent's normal behavior, flags anomalies, runs a lab-scoped red-team simulation against that baseline, scores blue's detection rate, and narrates the whole run to Telegram.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shehab6157-design/mcp-security-proxy.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/shehab6157-design/mcp-security-proxy/issues"
+  },
+  "homepage": "https://github.com/shehab6157-design/mcp-security-proxy#readme",
+  "dependencies": {
+    "@playwright/mcp": "^0.0.88"
+  }
+}

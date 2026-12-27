@@ -4,3 +4,5 @@ __pycache__/
 logs/*.jsonl
 detector/baseline.json
 .env
+node_modules/
+.playwright-mcp/
