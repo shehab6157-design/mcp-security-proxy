@@ -80,6 +80,29 @@ agent's baseline over time (e.g. via gradual memory/config/prompt manipulation).
   within each individual call's normal-looking range — confirm BASELINE_DRIFT fires
   even though the Phase 2 per-call detector alone would stay silent throughout.
 
+## Phase 8 — Web dashboard (on-demand trigger UI)
+Addresses wanting a phone-friendly way to trigger and watch runs, instead of SSH +
+terminal commands. This is a thin UI layer over the existing pipeline — it does NOT
+change any detection, scope-gating, or execution logic; trigger/run.py's underlying
+round-trip stays the single source of truth.
+
+- A lightweight FastAPI backend (dashboard/app.py) exposing:
+  - POST /api/run — kicks off a purple round-trip (params: rounds, impersonate_agent,
+    executor mock/caldera) by calling the existing run_purple_round_trip() function,
+    not duplicating its logic
+  - GET /api/status/{run_id} — polls status of an in-progress or completed run
+  - A simple static frontend (dashboard/static/index.html + minimal JS) with buttons
+    for common actions (e.g. "Run detection scan", "Run purple-team round") and a
+    live-updating log/status view
+- Runs use the SAME scope-gate, SAME executor safety checks as the CLI path — the
+  dashboard is a new way to trigger the existing pipeline, not a new pipeline
+- Explicit non-goal: this is not authentication-hardened or intended for exposure
+  beyond the local lab network — no user accounts, no HTTPS setup, single-user
+  personal tool only. State this plainly as a limitation, not a TODO to silently skip.
+- Verification approach: trigger a run via the dashboard's UI, confirm identical
+  results/logging to the same run triggered via trigger/run.py's CLI directly —
+  the dashboard must not produce different behavior than the existing verified path.
+
 ## Explicit non-goals / known limits (be honest about these, don't overclaim)
 - Does NOT solve general business-logic vulnerability judgment — novel cross-system logic
   flaws remain a human-review problem, this project only handles known documented patterns
