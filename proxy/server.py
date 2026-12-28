@@ -1,12 +1,23 @@
-"""MCP Security Proxy — Phase 1.
+"""MCP Security Proxy — the proxy itself.
 
 Sits between an AI agent (MCP client) and a real downstream MCP server. The
 agent is configured to launch this proxy instead of the real server; this
-proxy launches the real server itself as a subprocess, forwards every request
-to it, and writes a hash-chained audit log entry for every tool call.
+proxy launches the real server itself as a subprocess, writes a hash-chained
+audit log entry for every tool call, and - since Phase 8 - decides whether to
+forward it at all.
+
+Every call goes to proxy/gate.py first. A blocked call is logged with the
+reason it was stopped and answered with an MCP error; the downstream server
+never sees it. A call the gate wants a person to confirm waits on the local
+Approve / Deny page (proxy/approval.py) and is blocked if nobody answers.
+
+stdout belongs to the MCP stdio transport. Nothing here may print to it -
+logging goes to stderr, and the approval page is configured not to write to
+stdout at all.
 
 Usage:
     python -m proxy.server --config config/proxy_config.yaml
+    python -m proxy.server --config config/browser_proxy_config.yaml
 """
 
 from __future__ import annotations
@@ -15,6 +26,7 @@ import argparse
 import logging
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +38,14 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
+from detector.baseline import BASELINE_PATH
+from detector.suppression import KNOWN_JOBS_PATH
+from proxy import gate
+from proxy.addresses import APPROVAL_PORT
+from proxy.approval import TIMEOUT_SECONDS, ApprovalServer
 from proxy.audit_log import HashChainAuditLog
 from proxy.extract import extract_reasoning_summary, extract_target_resource, payload_size
+from proxy.task_lock import TASK_LOCK_PATH, ensure_approval_token
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,6 +64,19 @@ async def run_proxy(config: dict[str, Any]) -> None:
     agent_id = config["agent_id"]
     downstream_cfg = config["downstream"]
     audit_log = HashChainAuditLog(config.get("log_path", "logs/calls.jsonl"))
+
+    # Where the gate reads its rules from. Overridable in the config file so a
+    # test can point a whole proxy at throwaway files.
+    task_path = config.get("task_path", TASK_LOCK_PATH)
+    policy_path = config.get("policy_path", gate.POLICY_PATH)
+    baseline_path = config.get("baseline_path", BASELINE_PATH)
+    known_jobs_path = config.get("known_jobs_path", KNOWN_JOBS_PATH)
+
+    approvals = ApprovalServer(
+        ensure_approval_token(),
+        port=int(config.get("approval_port", APPROVAL_PORT)),
+        timeout_seconds=float(config.get("approval_timeout_seconds", TIMEOUT_SECONDS)),
+    )
 
     downstream_params = StdioServerParameters(
         command=downstream_cfg["command"],
@@ -78,21 +109,84 @@ async def run_proxy(config: dict[str, Any]) -> None:
     ) -> types.CallToolResult | types.InputRequiredResult:
         arguments = params.arguments or {}
         meta = dict(params.meta) if params.meta else None
+        size = payload_size(arguments)
+
+        def recheck_blocks() -> gate.Decision | None:
+            """Re-run every block check, with the clock as it is now.
+
+            Used after a person presses Approve: a call can wait up to a minute
+            on the approval page and a task lock can expire inside that window,
+            so an approval is not the last word.
+            """
+            later = datetime.now(timezone.utc)
+            return gate.block_checks(
+                agent_id,
+                params.name,
+                arguments,
+                gate.signals_for_one_call(
+                    agent_id,
+                    params.name,
+                    size,
+                    now=later,
+                    baseline_path=baseline_path,
+                    known_jobs_path=known_jobs_path,
+                ),
+                now=later,
+                task_path=task_path,
+                policy_path=policy_path,
+            )
+
+        decision = gate.decide(
+            agent_id,
+            params.name,
+            arguments,
+            now=datetime.now(timezone.utc),
+            payload_size=size,
+            task_path=task_path,
+            policy_path=policy_path,
+            baseline_path=baseline_path,
+            known_jobs_path=known_jobs_path,
+        )
+        decided_by = "gate"
+
+        if decision.action == gate.ASK:
+            decision, decided_by = await approvals.ask(
+                agent_id=agent_id,
+                tool_name=params.name,
+                arguments=arguments,
+                reason=decision.reason,
+                recheck=recheck_blocks,
+            )
 
         entry = audit_log.append(
             agent_id=agent_id,
             tool_name=params.name,
             target_resource=extract_target_resource(params.name, arguments),
-            payload_size=payload_size(arguments),
+            payload_size=size,
             reasoning_summary=extract_reasoning_summary(params.name, arguments, meta),
+            decision=decision.action,
+            reason=decision.reason,
+            decided_by=decided_by,
         )
         log.info(
-            "trace=%s tool=%s target=%s size=%dB",
+            "trace=%s tool=%s target=%s size=%dB decision=%s by=%s reason=%s",
             entry.trace_id,
             params.name,
             entry.target_resource,
             entry.payload_size,
+            decision.action,
+            decided_by,
+            decision.reason,
         )
+
+        if decision.action == gate.BLOCK:
+            # Return before the forward. The downstream server never sees this.
+            return types.CallToolResult(
+                content=[
+                    types.TextContent(type="text", text=f"blocked by gate: {decision.reason}")
+                ],
+                is_error=True,
+            )
 
         result = await ctx.lifespan_context.call_tool(params.name, arguments)
         if isinstance(result, (types.CallToolResult, types.InputRequiredResult)):
@@ -111,8 +205,18 @@ async def run_proxy(config: dict[str, Any]) -> None:
     )
 
     init_options = server.create_initialization_options()
-    async with stdio_server() as (agent_read, agent_write):
-        await server.run(agent_read, agent_write, init_options)
+    async with anyio.create_task_group() as tg:
+        await tg.start(approvals.serve)
+        if approvals.unavailable:
+            # Not fatal: the proxy keeps serving and every "ask" becomes a block.
+            log.warning("%s - calls needing a person will be blocked", approvals.unavailable)
+        else:
+            log.info("approval page: %s", approvals.address)
+
+        async with stdio_server() as (agent_read, agent_write):
+            await server.run(agent_read, agent_write, init_options)
+
+        tg.cancel_scope.cancel()
 
 
 def main() -> None:

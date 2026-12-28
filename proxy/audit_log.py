@@ -4,6 +4,21 @@ Each entry embeds the SHA-256 hash of the previous entry's canonical JSON, so an
 edit or deletion of a prior line breaks the chain for every entry after it. This
 is the equivalent of lateral-movement-detector's real_traffic.csv: the raw data
 source the anomaly detector (Phase 2) will baseline against.
+
+Phase 8 added three fields - decision, reason and decided_by - recording what
+proxy/gate.py decided about each call before it was forwarded, so a blocked
+call is still logged, with the reason it was stopped.
+
+verify_chain() needed no change for that, and logs written before Phase 8 still
+verify. It rebuilds each entry's body from whatever keys that line actually
+has, so an 8-field line is checked against its 8 fields and an 11-field line
+against its 11, and the chain runs straight through the schema change.
+
+The three fields default to "not-gated" rather than to "allow" because
+purple/orchestrator.py writes to this same log directly, injecting simulated
+red-team actions that never passed through the proxy. Defaulting them to
+"allow" would have those rows claim a gate decision that never happened; the
+default says plainly that no gate saw them.
 """
 
 from __future__ import annotations
@@ -30,6 +45,10 @@ class LogEntry:
     payload_size: int
     reasoning_summary: str
     prev_hash: str
+    # Phase 8: what the gate decided about this call, before it was forwarded.
+    decision: str = "not-gated"
+    reason: str = "written without passing the gate"
+    decided_by: str = "none"
     entry_hash: str = field(init=False, default="")
 
     def canonical_body(self) -> dict[str, Any]:
@@ -41,6 +60,9 @@ class LogEntry:
             "target_resource": self.target_resource,
             "payload_size": self.payload_size,
             "reasoning_summary": self.reasoning_summary,
+            "decision": self.decision,
+            "reason": self.reason,
+            "decided_by": self.decided_by,
             "prev_hash": self.prev_hash,
         }
 
@@ -88,6 +110,9 @@ class HashChainAuditLog:
         target_resource: str,
         payload_size: int,
         reasoning_summary: str,
+        decision: str = "not-gated",
+        reason: str = "written without passing the gate",
+        decided_by: str = "none",
     ) -> LogEntry:
         with self._lock:
             entry = LogEntry(
@@ -98,6 +123,9 @@ class HashChainAuditLog:
                 target_resource=target_resource,
                 payload_size=payload_size,
                 reasoning_summary=reasoning_summary,
+                decision=decision,
+                reason=reason,
+                decided_by=decided_by,
                 prev_hash=self._last_hash,
             )
             body_json = _canonical_json(entry.canonical_body())
