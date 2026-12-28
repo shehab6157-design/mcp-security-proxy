@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 logs/*.jsonl
 detector/baseline.json
+config/task.yaml
 .env
 node_modules/
 .playwright-mcp/
