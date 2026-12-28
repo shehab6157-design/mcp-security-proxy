@@ -1,0 +1,63 @@
+# MCP Security Proxy - Phase 8 gate policy
+#
+# What each agent identity is allowed to call, what always needs a person, and
+# which argument text is refused outright. proxy/gate.py reads this before
+# every call.
+#
+# FAIL-CLOSED. If this file is missing, unreadable, has no `agents` block, does
+# not list the calling agent, or contains a pattern that is not a valid regular
+# expression, every call is blocked. There is no "carry on without a policy"
+# path, the same rule config/lab_scope.yaml already follows for red-team targets.
+#
+# This file is NOT the authority on what the task may do - config/task.yaml is,
+# and it is signed. This file narrows a task further; it cannot widen one. A
+# tool listed here still gets blocked if the signed task lock refuses it.
+#
+# Fields per agent:
+#   allowed_tools     exact tool names. Anything not listed is blocked.
+#   always_ask        tools that stop at the approval page even when nothing
+#                     looks wrong. Only reached when no block check fired -
+#                     block always wins over ask.
+#   blocked_patterns  regular expressions matched against the call's arguments
+#                     as JSON text (written with ensure_ascii=False, so a
+#                     pattern in Arabic or Hebrew matches the characters
+#                     themselves rather than \uXXXX escapes).
+
+agents:
+  # The bundled mock downstream server (config/proxy_config.yaml). These three
+  # tools only - this identity cannot drive a browser.
+  dev-test-agent:
+    allowed_tools: [echo, get_time, read_file]
+    always_ask: []
+    blocked_patterns:
+      - "(?i)password"
+      - "(?i)\\bsecret\\b"
+      - "/etc/shadow"
+
+  # The browser (config/browser_proxy_config.yaml, @playwright/mcp). A separate
+  # identity on purpose: a browser reaches the whole internet, so it should not
+  # also hold the file-reading tools, and the detector baselines the two
+  # separately rather than averaging a browser's behaviour together with a
+  # file reader's.
+  #
+  # browser_click always asks because a click is the one action whose target
+  # the gate cannot read: @playwright/mcp 0.0.88 passes an element reference
+  # like "e5" plus a description the AGENT wrote, and no address at all.
+  browser-agent:
+    allowed_tools: [browser_navigate, browser_snapshot, browser_click]
+    always_ask: [browser_click]
+    blocked_patterns:
+      - "(?i)password"
+      - "(?i)\\bsecret\\b"
+
+# Which of the four dangerous verbs a tool performs. A tool named here is never
+# forwarded silently: if the signed task lock says no to that verb the call is
+# blocked, and if it says yes the call still stops at the approval page.
+#
+# None of the tools below exist in this lab yet - they are the shape a real
+# downstream server's tools would be tagged with, and the tests use them.
+tool_capabilities:
+  pay: [checkout, charge_card]
+  send: [send_email, send_message]
+  delete: [delete_file]
+  login: [login]

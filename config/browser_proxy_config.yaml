@@ -1,0 +1,20 @@
+# MCP Security Proxy - the browser proxy instance
+#
+# A second proxy process, in front of @playwright/mcp instead of the bundled
+# mock server. Run it the same way:
+#
+#   venv/bin/python3 -m proxy.server --config config/browser_proxy_config.yaml
+#
+# agent_id is browser-agent, not dev-test-agent: the browser is a separate
+# identity with its own row in config/policy.yaml and its own baseline. Both
+# identities write to the same logs/calls.jsonl, which is what lets the
+# detector profile them side by side.
+
+agent_id: browser-agent
+
+downstream:
+  command: node_modules/.bin/playwright-mcp
+  args:
+    - --headless
+
+log_path: logs/calls.jsonl
