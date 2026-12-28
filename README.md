@@ -131,7 +131,7 @@ evolve separately.
 
 | Package    | Role |
 |------------|------|
-| `proxy/`   | Stdio MCP proxy. Sits between the agent and a real downstream MCP server, forwards every call, writes a hash-chained audit entry (`trace_id`, UTC timestamp, `agent_id`, `tool_name`, `target_resource`, `payload_size`, `reasoning_summary`) for each one. |
+| `proxy/`   | Stdio MCP proxy. Sits between the agent and a real downstream MCP server, decides whether each call may go through, and writes a hash-chained audit entry (`trace_id`, UTC timestamp, `agent_id`, `tool_name`, `target_resource`, `payload_size`, `reasoning_summary`, `decision`, `reason`, `decided_by`) for every call, forwarded or not. A blocked call is answered with an MCP error and never reaches the downstream server. |
 | `proxy/gate.py` | Decides `allow`, `ask` or `block` for one call, before it is forwarded, with no AI model involved. Reads the signed task lock, `config/policy.yaml` and the detector's baseline. Every block check runs before any ask check, so block always wins over ask. Reads the real call arguments, never `target_resource`. |
 | `proxy/task_lock.py`, `tools/lock_task.py` | The task lock. A human answers once (which sites, may it pay, send, delete or log in, for how many hours); the answers are signed with an Ed25519 key kept in `~/.agent-guard/`, outside the repo. The proxy re-checks the signature on every call; missing, edited or expired means every call is blocked. |
 | `proxy/addresses.py` | The address rules, in one place because the gate and the lock CLI must not disagree. Checks shape before parsing, because `urlparse` is not a browser's parser. |
@@ -350,11 +350,15 @@ itself:
   used about 30 to 40% of the time) hasn't been measured and could plausibly have a
   higher natural noise floor. That generalization remains untested.
 
-- Other explicit non-goals carried over from `PROJECT_SPEC.md`: no
-  least-privilege or access-control enforcement (`trigger/containment.py` only ever
-  produces a human-facing recommendation, never a real action), and this isn't
-  positioned as a competitor to commercial autonomous pentesting tools (XBOW,
-  Pentera, etc.). It's a smaller, specialized portfolio project.
+- **Access control is enforced at the proxy, but only there.** This used to be listed as
+  deferred; since Phase 8 a call really can be blocked before it reaches a tool. The
+  honest scope is narrow, though: it is one gate at one chokepoint, with the holes listed
+  above. `trigger/containment.py` is still only ever a human-facing recommendation and
+  never a real action, and nothing here does least privilege across a system.
+
+- Other explicit non-goals carried over from `PROJECT_SPEC.md`: this isn't positioned as
+  a competitor to commercial autonomous pentesting tools (XBOW, Pentera, etc.). It's a
+  smaller, specialized portfolio project.
 
 ## Safety
 

@@ -17,8 +17,11 @@ A related project (lateral-movement-detector) already built and validated:
 - Four signal types: NEW_PEER, OFF_HOURS, VOLUME_OUTLIER, FANOUT_SPIKE
 - Detected a simulated SSH-flood attack 5/5 with 0 false positives on real captured traffic
 
-## Phase 1 — MCP Proxy (current phase)
-Build an MCP proxy that sits between an AI agent and its tools, logging every call:
+## Phase 1 — MCP Proxy
+Build an MCP proxy that sits between an AI agent and its tools, logging every call.
+Phase 8 added the decision in front of that forward: a call is now allowed, held for a
+person, or blocked outright, so "logging every call" no longer means "forwarding every
+call". The log fields below gained decision, reason and decided_by.
 - Fields per log entry: trace_id, timestamp (UTC), agent_id, tool_name, target_resource,
   payload_size, a short reasoning_summary
 - Each entry includes a hash of the previous entry (hash-chained, tamper-evident, append-only)
@@ -80,11 +83,34 @@ agent's baseline over time (e.g. via gradual memory/config/prompt manipulation).
   within each individual call's normal-looking range — confirm BASELINE_DRIFT fires
   even though the Phase 2 per-call detector alone would stay silent throughout.
 
+## Phase 8 — Decide before forwarding
+Put a decision in front of every forward, with no AI model involved:
+- A task lock a human signs once (`tools/lock_task.py` -> `config/task.yaml`, Ed25519,
+  key in `~/.agent-guard/`, never in the repo): which sites, whether the agent may pay,
+  send, delete or log in, and for how many hours. Missing, edited or expired blocks
+  every call.
+- `proxy/gate.py` answers allow, ask or block with a short reason. Every block check runs
+  before any ask check, so block always wins over ask. It reads the real call arguments,
+  never the best-effort `target_resource` field.
+- `config/policy.yaml`: per-agent allowed tools, tools that always need a person, and
+  refused argument patterns. Missing or broken blocks every call.
+- The existing NEW_TOOL / OFF_PATTERN / PAYLOAD_OUTLIER signals are reused per call,
+  through `detector/suppression.py` as usual: two block, one asks.
+- Ask means a local Approve / Deny page at a secret address, with a one-time code per
+  call; no answer in 60 seconds blocks, and Approve re-checks everything first.
+- `decision`, `reason` and `decided_by` go into the hash-chained log, so a blocked call
+  is still recorded with what stopped it. `verify_chain` passes over logs written before
+  and after the change.
+
 ## Explicit non-goals / known limits (be honest about these, don't overclaim)
 - Does NOT solve general business-logic vulnerability judgment — novel cross-system logic
   flaws remain a human-review problem, this project only handles known documented patterns
-- Does NOT implement least-privilege/scope-enforcement access control (deferred — this is
-  for personal use only, not a multi-agent production system)
+- Access control is no longer deferred, but it is narrow. Phase 8 enforces a signed task
+  lock and a per-agent policy at the proxy, so a call can be blocked before it reaches a
+  tool. What it does NOT do: it sees only the address an agent types, not the links it
+  clicks or the redirects a page serves; and its keys are protected by file permissions,
+  so code running as the same user can read them. It is a gate in one chokepoint, not
+  least privilege across a system
 - Not a replacement for commercial autonomous pentesting tools (XBOW, Pentera, etc.) —
   a smaller specialized portfolio project, not a competitor
 
