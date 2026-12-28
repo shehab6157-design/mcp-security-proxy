@@ -1,9 +1,9 @@
 # MCP Security Proxy
 
-A personal, on-demand red, blue and purple team lab project. It logs every tool call an
-AI agent makes through an MCP proxy, baselines each agent's normal behavior, flags
-anomalies, runs a lab-scoped red-team simulation against that baseline, scores
-blue's detection rate, and narrates the whole run to Telegram.
+A personal, on-demand red, blue and purple team lab project. It decides whether each tool
+call an AI agent makes may go through at all, logs every one, baselines each agent's normal
+behavior, flags anomalies, runs a lab-scoped red-team simulation against that baseline,
+scores blue's detection rate, and narrates the whole run to Telegram.
 
 Not a daemon. Nothing here runs all the time. It's triggered by a CLI command or a cron
 job, does one run, and exits. Targets are restricted to self-owned lab VMs only,
@@ -32,15 +32,41 @@ a traffic capture, rather than starting the detection approach from scratch.
 
 ```
 AI agent (MCP client)
-       │
-       ▼
-┌─────────────────┐     forwards every call     ┌────────────────────┐
-│   proxy/server   │ ──────────────────────────▶ │ real downstream MCP │
-│  (stdio MCP      │ ◀────────────────────────── │      server         │
-│   proxy)         │        returns result        └────────────────────┘
-└─────────────────┘
-       │ writes one hash-chained entry per call
-       ▼
+          │
+          ▼
+  ┌────────────────────────┐
+  │      proxy/server      │
+  └────────────────────────┘
+          │ every call, before anything is forwarded
+          ▼
+  ┌────────────────────────┐
+  │       proxy/gate       │
+  │                        │
+  │  allow / ask / block   │
+  └────────────────────────┘
+      │       │        │       reads, every call:
+    allow    ask     block       config/task.yaml  (signed; key in ~/.agent-guard/)
+      │       │        │         config/policy.yaml
+      │       │        │         detector/baseline.json
+      │       │        │
+      │       │        └──▶ never forwarded. The agent gets an MCP error
+      │       │             carrying the reason.
+      │       ▼
+      │   proxy/approval — Approve or Deny, at a secret local address.
+      │   No answer in 60 seconds blocks. Approve re-runs every block
+      │   check first, in case the task expired while you decided.
+      │       │
+      │    approved
+      ▼       │
+  ┌────────────────────────┐
+  │    real downstream     │
+  │       MCP server       │
+  └────────────────────────┘
+      (never sees a blocked call)
+          │
+          │ one hash-chained entry per call,
+          │ decision and reason included
+          ▼
 logs/calls.jsonl  (proxy/audit_log.py — append-only, tamper-evident)
        │
        ▼
@@ -106,6 +132,10 @@ evolve separately.
 | Package    | Role |
 |------------|------|
 | `proxy/`   | Stdio MCP proxy. Sits between the agent and a real downstream MCP server, forwards every call, writes a hash-chained audit entry (`trace_id`, UTC timestamp, `agent_id`, `tool_name`, `target_resource`, `payload_size`, `reasoning_summary`) for each one. |
+| `proxy/gate.py` | Decides `allow`, `ask` or `block` for one call, before it is forwarded, with no AI model involved. Reads the signed task lock, `config/policy.yaml` and the detector's baseline. Every block check runs before any ask check, so block always wins over ask. Reads the real call arguments, never `target_resource`. |
+| `proxy/task_lock.py`, `tools/lock_task.py` | The task lock. A human answers once (which sites, may it pay, send, delete or log in, for how many hours); the answers are signed with an Ed25519 key kept in `~/.agent-guard/`, outside the repo. The proxy re-checks the signature on every call; missing, edited or expired means every call is blocked. |
+| `proxy/addresses.py` | The address rules, in one place because the gate and the lock CLI must not disagree. Checks shape before parsing, because `urlparse` is not a browser's parser. |
+| `proxy/approval.py` | The local Approve / Deny page, at a secret address on `127.0.0.1:8700`. Each waiting call carries a one-time code; no answer in 60 seconds blocks; Approve re-runs the block checks in case the task expired while you were deciding. |
 | `detector/`| Learns a per-agent baseline (known tools, active hours, average and spread of payload size, average and spread of fan-out per time window) from the call log, then flags calls that deviate. A single signal becomes an `observation` (logged only); two or more correlated signals become an `alert`. |
 | `detector/suppression.py` | Checks anomalies against `config/known_jobs.yaml`, the documented recurring legitimate patterns (agent, tool, hour window and payload range). Matched signals become `suppressed`, not silently dropped: the output still shows what was suppressed and by which job. |
 | `red/`     | Lab-scoped red-team simulation. `scope.py` is a fail-closed allowlist loader (a missing, empty or wildcard scope means no targets, ever); `executor.py`'s base class re-checks scope itself before any technique runs, so even a bug in the orchestrator can't get a live action dispatched out-of-scope; `MockExecutor` just reports what it would have done. |
@@ -121,18 +151,30 @@ see `PROJECT_SPEC.md`'s environment notes).
 pip install -r requirements.txt
 ```
 
-**1. Generate some call traffic** through the proxy (dev smoke test against the
-bundled mock downstream server):
+**1. Lock a task.** Nothing goes through the proxy without one:
 
 ```bash
-python3 -m proxy.test_client
+venv/bin/python3 -m tools.lock_task
+```
+
+It asks which sites the agent may use, whether it may pay, send, delete or log in,
+and for how many hours, then writes and signs `config/task.yaml`. It also prints
+the secret address of the Approve / Deny page. The signing key is generated on
+first run into `~/.agent-guard/`, never into the repo, and `config/task.yaml` is
+gitignored: it is per-run state, like `logs/*.jsonl`.
+
+**2. Generate some call traffic** through the proxy (dev smoke test against the
+bundled mock downstream server, showing one allowed and one blocked call):
+
+```bash
+venv/bin/python3 -m proxy.test_client
 ```
 
 This drives `proxy/server.py` (configured via `config/proxy_config.yaml`), which
 appends entries to `logs/calls.jsonl`. Run it a number of times (or point a real
 MCP agent at the proxy) to build up enough history for a baseline.
 
-**2. Build the baseline:**
+**3. Build the baseline:**
 
 ```bash
 python3 -m detector.baseline logs/calls.jsonl
@@ -140,7 +182,7 @@ python3 -m detector.baseline logs/calls.jsonl
 
 Writes `detector/baseline.json`.
 
-**3. Run the detector standalone:**
+**4. Run the detector standalone:**
 
 ```bash
 python3 -m detector.detector logs/calls.jsonl
@@ -148,14 +190,14 @@ python3 -m detector.detector logs/calls.jsonl
 
 Prints alerts / observations / suppressed calls against `config/known_jobs.yaml`.
 
-**4. Run a red-team simulation on its own** (mock executor, targets restricted to
+**5. Run a red-team simulation on its own** (mock executor, targets restricted to
 `config/lab_scope.yaml`):
 
 ```bash
 python3 -m red.orchestrator --runs 3
 ```
 
-**5. Run red and blue together and score detection:**
+**6. Run red and blue together and score detection:**
 
 ```bash
 python3 -m purple.orchestrator --rounds 5 --impersonate-agent dev-test-agent
@@ -164,7 +206,7 @@ python3 -m purple.orchestrator --rounds 5 --impersonate-agent dev-test-agent
 Requires a baseline that already contains `--impersonate-agent`'s identity (step 2
 must have run against call history for that agent first).
 
-**6. Run the full on-demand pipeline with Telegram notifications:**
+**7. Run the full on-demand pipeline with Telegram notifications:**
 
 ```bash
 cp .env.example .env   # fill in TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID, or leave blank
@@ -178,10 +220,73 @@ pipeline runs the same either way. For scheduled runs, add a cron entry, for exa
 0 3 * * * cd /path/to/mcp-security-proxy && venv/bin/python3 -m trigger.run
 ```
 
+To put the gate in front of a real browser instead of the mock server, run a second
+proxy with its own identity:
+
+```bash
+venv/bin/python3 -m proxy.server --config config/browser_proxy_config.yaml
+```
+
+That instance is `browser-agent`, which `config/policy.yaml` gives only
+`browser_navigate`, `browser_snapshot` and `browser_click`, and no file-reading tools.
+`browser_click` always asks, because a click is the one action whose target the gate
+cannot read.
+
 ## Known limitations
 
 Being upfront about where this project currently overstates or hasn't yet proven
 itself:
+
+- **The gate only sees the address the agent types.** This is the biggest hole in
+  Phase 8 and it is structural, not a bug. `browser_navigate` carries a `url`, so it
+  is scoped against the task lock. A link the agent clicks carries no address at all
+  (`@playwright/mcp` 0.0.88's `browser_click` passes an element reference like `e5`
+  plus a description the agent wrote), and a redirect a page serves is never a string
+  the gate sees. So navigation by click or redirect is unscoped by construction.
+  Until there is a real door in front of the browser, the secret approval address and
+  the hard rule on port 8700 stand in for it, and they protect the approval page
+  specifically, not the site scope in general.
+
+- **An agent with a shell as the same user can read the signing key.**
+  `~/.agent-guard/` is mode 0600 inside a 0700 directory, which stops another account
+  and stops a tool that can only reach the repo. It does not stop code running as this
+  user. The task lock is tamper-evident against edits to `config/task.yaml` — editing
+  any field, including `expires_at`, breaks the signature and blocks every call — but
+  it is not evidence against someone who can read `task_key` and sign a new lock. This
+  is the same process-level, convention-based caveat `red/scope.py` documents about
+  itself, and the same answer: it is not a substitute for real isolation.
+
+- **The approval page cannot tell you what a click really does.** It escapes every
+  value, so agent text cannot break the page, but escaping cannot make that text true.
+  On `demo_site/index.html` the button that charges 499 is labelled "Continue
+  reading", so an agent describing it accurately produces an approval screen that
+  reads like a harmless one. The page says so on itself, and `browser_click` is on
+  `always_ask` rather than trusted, but a human pressing Approve is still being asked
+  to judge something they cannot fully see.
+
+- **`:8700` is refused inside any string, anywhere.** The check is text, not a parse,
+  because `0.0.0.0`, `127.1`, `a.localhost` and `[::1]` all reach the same page and
+  there is no list of host spellings to enumerate. A legitimate argument that happens
+  to contain `:8700` is therefore over-blocked. Chosen deliberately over a cleverer
+  parse, for the reason in the next point.
+
+- **Shape rules refuse valid URLs.** An address argument must start with `http://` or
+  `https://` and contain no backslash, space, control character or `@` in its
+  authority, so a real URL with userinfo or an encoded space is refused. This is
+  because Python's `urlparse` is not a browser's parser and the two disagree on real
+  input: `localhost:8700` parses with no host at all while a browser opens it, and
+  `http://localhost:8098\@localhost:8099` parses as port 8099 while the browser goes to
+  8098. Refusing the characters that make parsers disagree is sound; out-parsing a
+  browser is not.
+
+- **An address argument not named `url`, `uri` or `endpoint`** gets the port-8700
+  check, because that looks at every string, but no site scoping. A downstream server
+  that names its address argument something else needs adding to `ADDRESS_ARG_NAMES`.
+
+- **`detector/baseline.py` still learns from every logged line, blocked ones
+  included.** A blocked call never happened, so counting it as normal behaviour is
+  arguably wrong. Filtering it would mean changing `detector/`, which was out of scope
+  for Phase 8, so it is documented rather than quietly fixed.
 
 - **Live Caldera integration exists, but mock is still the default.**
   `red/executor.py` now includes `CalderaExecutor` alongside `MockExecutor`,

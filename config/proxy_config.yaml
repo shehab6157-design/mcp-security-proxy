@@ -7,7 +7,11 @@
 agent_id: dev-test-agent
 
 downstream:
-  command: python3
+  # The venv interpreter explicitly, not a bare "python3": the proxy launches
+  # this itself, and the MCP stdio client hands a child a minimal environment,
+  # so a bare name resolves to the system Python and the downstream server
+  # starts without anyio or mcp installed.
+  command: venv/bin/python3
   args:
     - -m
     - proxy.mock_downstream_server

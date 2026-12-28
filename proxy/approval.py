@@ -43,7 +43,7 @@ from typing import Any, Callable
 
 import anyio
 import uvicorn
-from fastapi import FastAPI, Form, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from proxy.addresses import APPROVAL_HOST, APPROVAL_PORT
@@ -227,13 +227,20 @@ class ApprovalServer:
             return HTMLResponse(self.render())
 
         @app.post("/{token}/decide", response_class=HTMLResponse)
-        async def decide(
-            token: str,
-            request_id: str = Form(...),
-            code: str = Form(...),
-            answer: str = Form(...),
-        ) -> HTMLResponse:
+        async def decide(token: str, request: Request) -> HTMLResponse:
+            # The form is read by hand, after the token check. Declaring the
+            # fields as Form(...) would have FastAPI validate them first, so a
+            # POST to any wrong token answered 422 instead of 404 - which
+            # confirms the route exists and what shape it takes. Every wrong
+            # path must look identical from outside.
             check_token(token)
+
+            form = await request.form()
+            request_id = str(form.get("request_id") or "")
+            code = str(form.get("code") or "")
+            answer = str(form.get("answer") or "")
+            if not request_id or not code or not answer:
+                return HTMLResponse(self._notice("That form was incomplete."), status_code=400)
 
             pending = self._pending.get(request_id)
             if pending is None:
