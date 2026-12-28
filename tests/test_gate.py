@@ -1108,6 +1108,13 @@ def test_every_line_on_stdout_is_a_json_rpc_message(lab):
     assert "decision=block" in stderr
     assert "no answer on the approval page" in stderr
 
+    # The secret approval address must not be written to the log on every start.
+    token = (lab.guard_home / "approval_token").read_text(encoding="utf-8").strip()
+    assert token, "the test did not find a token to look for"
+    assert token not in stderr, "the proxy wrote the secret approval address to its log"
+    assert "approval page ready" in stderr, "it should still say the page is up"
+    assert "lock_task" in stderr, "and where to find the address"
+
 
 
 def test_the_approval_page_writes_nothing_to_stdout():
@@ -1157,3 +1164,263 @@ def test_the_approval_page_writes_nothing_to_stdout():
         capture.close()
 
     assert written == b"", f"the approval page wrote to stdout: {written[:400]!r}"
+
+
+# ---------------------------------------------------------------------------
+# fix 1: an address the parser cannot read must be a logged block, not a crash
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[::1",  # unterminated IPv6 literal: urlparse itself raises
+        "http://exa℀mple.com/",  # U+2100 fails NFKC normalisation
+        "http://a℀.com:80/",
+        "http://[::1]:70000/",  # .port raises, Port out of range
+    ],
+)
+def test_an_unreadable_address_blocks_instead_of_raising(lab, url):
+    """urlparse raises on these, not only .hostname and .port.
+
+    Before the fix the exception escaped decide(), so the call was not
+    forwarded - safe - but no line reached the audit log either, which is the
+    one outcome a tamper-evident log exists to prevent.
+    """
+    decision = lab.decide("browser-agent", "browser_navigate", {"url": url})
+    assert decision.action == BLOCK
+    assert decision.reason
+
+
+@pytest.mark.parametrize("url", ["http://[::1", "http://exa℀mple.com/"])
+def test_the_address_helpers_do_not_raise(url):
+    from proxy.addresses import check_address_shape, normalize_origin, same_origin
+
+    assert check_address_shape(url) is not None  # a reason, not an exception
+    assert normalize_origin(url) is None
+    assert same_origin(url, ("http://127.0.0.1:8099",)) is False
+
+
+def test_a_gate_that_raises_becomes_a_block(lab, monkeypatch):
+    """The safety net in proxy/server.py, tested with a gate that always raises."""
+    from proxy import server
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError("something nobody predicted")
+
+    monkeypatch.setattr(server.gate, "decide", explode)
+
+    decision = server.safe_decide(
+        "dev-test-agent",
+        "get_time",
+        {},
+        payload_size=0,
+        task_path=lab.task_path,
+        policy_path=lab.policy_path,
+        baseline_path=lab.baseline_path,
+        known_jobs_path=lab.known_jobs_path,
+    )
+    assert decision.action == BLOCK
+    assert "could not decide" in decision.reason
+    assert "RuntimeError" in decision.reason
+
+
+def test_safe_decide_passes_a_normal_answer_through(lab):
+    from proxy import server
+
+    decision = server.safe_decide(
+        "dev-test-agent",
+        "get_time",
+        {},
+        payload_size=0,
+        task_path=lab.task_path,
+        policy_path=lab.policy_path,
+        baseline_path=lab.baseline_path,
+        known_jobs_path=lab.known_jobs_path,
+    )
+    assert decision.action == ALLOW
+
+
+# ---------------------------------------------------------------------------
+# fix 2: the refresh must go to the token's main page, not to <token>/decide
+# ---------------------------------------------------------------------------
+
+
+def test_the_page_after_approve_refreshes_to_the_main_page():
+    """The notice is returned from POST <token>/decide, so a bare meta refresh
+    re-requested that path with GET and the browser showed Method Not Allowed."""
+    token = "f" + "r" * 31
+    port = _free_port()
+    captured: dict[str, str] = {}
+
+    async def scenario():
+        async with anyio.create_task_group() as tg:
+            server = ApprovalServer(token, port=port, timeout_seconds=5)
+            await tg.start(server.serve)
+            base = f"http://127.0.0.1:{port}"
+
+            async def asker():
+                await server.ask(
+                    agent_id="dev-test-agent", tool_name="checkout",
+                    arguments={"amount": 499}, reason="checkout can pay",
+                )
+
+            tg.start_soon(asker)
+            await anyio.sleep(0.1)
+            async with httpx.AsyncClient() as client:
+                captured["main"] = (await client.get(f"{base}/{token}")).text
+                request_id, code = _form_fields(captured["main"])
+                notice = await client.post(
+                    f"{base}/{token}/decide",
+                    data={"request_id": request_id, "code": code, "answer": "approve"},
+                )
+                captured["notice"] = notice.text
+                # and the refresh target really is reachable with GET
+                captured["refresh_status"] = str(
+                    (await client.get(f"{base}/{token}")).status_code
+                )
+            await anyio.sleep(0.2)
+            tg.cancel_scope.cancel()
+
+    anyio.run(scenario)
+
+    expected = f"content='2;url=/{token}'"
+    assert expected in captured["notice"], "the notice page must refresh to the main page"
+    assert expected in captured["main"], "the main page must name its refresh target too"
+    assert "url=/" in captured["notice"] and "/decide" not in captured["notice"].split("refresh")[1][:80]
+    assert captured["refresh_status"] == "200"
+
+
+# ---------------------------------------------------------------------------
+# fix 3: non-ASCII text must be a 404, not a 500
+# ---------------------------------------------------------------------------
+
+
+def test_non_ascii_paths_and_codes_do_not_crash_the_page():
+    """secrets.compare_digest raises TypeError on non-ASCII strings."""
+    token = "n" + "a" * 31
+    port = _free_port()
+    seen: dict[str, int] = {}
+
+    async def scenario():
+        async with anyio.create_task_group() as tg:
+            server = ApprovalServer(token, port=port, timeout_seconds=5)
+            await tg.start(server.serve)
+            base = f"http://127.0.0.1:{port}"
+
+            async def asker():
+                await server.ask(
+                    agent_id="dev-test-agent", tool_name="checkout",
+                    arguments={"amount": 499}, reason="checkout can pay",
+                )
+
+            tg.start_soon(asker)
+            await anyio.sleep(0.1)
+            async with httpx.AsyncClient() as client:
+                for label, path in [
+                    ("accented path", "/tokén"),
+                    ("arabic path", "/رمز"),
+                    ("hebrew path", "/אסימון"),
+                    ("emoji path", "/🔑"),
+                ]:
+                    seen[label] = (await client.get(base + path)).status_code
+
+                request_id, _code = _form_fields((await client.get(f"{base}/{token}")).text)
+                seen["non-ascii code"] = (
+                    await client.post(
+                        f"{base}/{token}/decide",
+                        data={"request_id": request_id, "code": "códe", "answer": "approve"},
+                    )
+                ).status_code
+                seen["non-ascii token on decide"] = (
+                    await client.post(
+                        f"{base}/tokén/decide",
+                        data={"request_id": request_id, "code": "x", "answer": "approve"},
+                    )
+                ).status_code
+            await anyio.sleep(0.2)
+            tg.cancel_scope.cancel()
+
+    anyio.run(scenario)
+
+    for label in ["accented path", "arabic path", "hebrew path", "emoji path"]:
+        assert seen[label] == 404, f"{label} answered {seen[label]}, it must be a 404"
+    assert seen["non-ascii token on decide"] == 404
+    assert seen["non-ascii code"] == 403, "a non-ASCII code is simply the wrong code"
+
+
+# ---------------------------------------------------------------------------
+# fix 5: a protected name inside a longer string
+# ---------------------------------------------------------------------------
+
+
+def test_a_protected_name_inside_a_longer_string_is_refused(lab):
+    """Resolving a string as a path only works when the WHOLE string is a path.
+
+    "cat ~/.agent-guard/task_key" resolves to "<cwd>/cat ~/.agent-guard/task_key",
+    nowhere near the key directory, so the resolve test alone missed it.
+    """
+    for text in [
+        "cat ~/.agent-guard/task_key",
+        "please run: cat ~/.agent-guard/task_key",
+        "the key is in ~/.agent-guard/",
+        "look at .agent-guard/task_key.pub",
+    ]:
+        decision = lab.decide("dev-test-agent", "echo", {"text": text}, now=lab.now)
+        assert decision.action == BLOCK, text
+        assert "key directory" in decision.reason, text
+
+    for text in [
+        "cat config/task.yaml",
+        "sed -i s/false/true/ config/policy.yaml",
+        "the answer is in config/task.yaml somewhere",
+    ]:
+        decision = lab.decide("dev-test-agent", "echo", {"text": text}, now=lab.now)
+        assert decision.action == BLOCK, text
+        assert "decides what is allowed" in decision.reason, text
+
+
+def test_the_configured_paths_are_protected_by_name_too(lab):
+    """Not just the default names: whatever this proxy was pointed at."""
+    decision = lab.decide(
+        "dev-test-agent", "echo", {"text": f"copy {lab.task_path} somewhere"}
+    )
+    assert decision.action == BLOCK
+    assert "decides what is allowed" in decision.reason
+
+
+def test_ordinary_text_is_still_allowed(lab):
+    """The substring rule must not swallow everything."""
+    for text in ["guard the agent", "task.yaml is a file name", "policy matters", "agent guard"]:
+        assert lab.decide("dev-test-agent", "echo", {"text": text}).action == ALLOW, text
+
+
+# ---------------------------------------------------------------------------
+# fix 6: the documents must not still promise something this code stopped doing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("document", ["README.md", "PROJECT_SPEC.md"])
+def test_the_documents_do_not_claim_every_call_is_forwarded(document):
+    text = (REPO / document).read_text(encoding="utf-8")
+
+    stale = [
+        "forwards every call",
+        "access control (deferred",
+        "access-control enforcement (`trigger/containment.py` only ever",
+        "logging every call:",
+    ]
+    for claim in stale:
+        assert claim not in text, f"{document} still says {claim!r}"
+
+
+def test_the_documents_say_a_call_can_be_blocked():
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    spec = (REPO / "PROJECT_SPEC.md").read_text(encoding="utf-8")
+
+    assert "never reaches the downstream server" in readme
+    assert "decided_by" in readme
+    assert "Access control is enforced at the proxy" in readme
+
+    assert "Phase 8" in spec
+    assert "no longer deferred" in spec

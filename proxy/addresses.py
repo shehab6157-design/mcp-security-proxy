@@ -100,16 +100,19 @@ def check_address_shape(value: Any) -> str | None:
     if "@" in _authority_of(value):
         return "address has an @ before the path"
 
-    parsed = urlparse(value)
-    scheme = parsed.scheme.lower()
-    if scheme not in DEFAULT_PORTS:
-        return f"address scheme {scheme!r} is not http or https"
-
+    # urlparse itself raises, not only .hostname and .port: "http://[::1" is an
+    # unterminated IPv6 literal, and a host carrying a character like U+2100
+    # fails NFKC normalisation. Both have to be inside the try, or the gate
+    # raises out of decide() and the call leaves no line in the log at all.
     try:
+        parsed = urlparse(value)
+        scheme = parsed.scheme.lower()
+        if scheme not in DEFAULT_PORTS:
+            return f"address scheme {scheme!r} is not http or https"
         host = parsed.hostname
         port = parsed.port
-    except ValueError as exc:  # e.g. a port that is not a number
-        return f"address has an unreadable port ({exc})"
+    except ValueError as exc:
+        return f"address cannot be read ({exc})"
 
     if not host:
         return "address has no host"
@@ -126,14 +129,15 @@ def normalize_origin(url: str) -> str | None:
     check_address_shape() first for anything an agent sent; this function only
     normalizes, it does not judge.
     """
-    parsed = urlparse(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in DEFAULT_PORTS:
-        return None
     try:
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        if scheme not in DEFAULT_PORTS:
+            return None
         host = parsed.hostname
         port = parsed.port
     except ValueError:
+        # Same reason as check_address_shape: urlparse raises on some inputs.
         return None
     if not host:
         return None

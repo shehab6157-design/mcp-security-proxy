@@ -206,24 +206,67 @@ def _address_arguments(value: Any) -> Iterator[tuple[str, Any]]:
 # --------------------------------------------------------------------------
 
 
+# Names that must never appear in an argument, however they are spelled. These
+# are matched as plain substrings, because resolving a string as a path only
+# works when the WHOLE string is a path: "cat ~/.agent-guard/task_key" resolves
+# to "<cwd>/cat ~/.agent-guard/task_key", which is nowhere near the key
+# directory, so the resolve test alone missed every protected name embedded in
+# a command line or a sentence.
+KEY_DIRECTORY_REASON = "it names the task lock key directory"
+DECIDES_REASON = "it names a file that decides what is allowed"
+
+PROTECTED_NAMES = (
+    (".agent-guard", KEY_DIRECTORY_REASON),
+    ("config/task.yaml", DECIDES_REASON),
+    ("config/policy.yaml", DECIDES_REASON),
+)
+
+
+def _protected_substrings(
+    task_path: str | Path, policy_path: str | Path
+) -> tuple[tuple[str, str], ...]:
+    """The fixed names, plus whatever paths this proxy was actually configured with.
+
+    Each carries its own reason, so the log says which thing was touched rather
+    than one vague line for all three.
+    """
+    found = list(PROTECTED_NAMES)
+    for path, reason in (
+        (guard_home(), KEY_DIRECTORY_REASON),
+        (Path(task_path), DECIDES_REASON),
+        (Path(policy_path), DECIDES_REASON),
+    ):
+        text = str(path)
+        if text and all(text != existing for existing, _ in found):
+            found.append((text, reason))
+    return tuple(found)
+
+
 def _hard_rule_reason(arguments: Any, task_path: str | Path, policy_path: str | Path) -> str | None:
     """Rules no config file can switch off.
 
-    Two tests against every string in the arguments:
+    Three tests against every string in the arguments:
       1. does it name the approval page's port, on any host at all
-      2. does it resolve to the key directory or to one of the two files that
+      2. does it contain a protected name anywhere inside it
+      3. does it resolve to the key directory or to one of the two files that
          decide what is allowed
 
-    Paths are resolved first, so "..", "~" and symlinks are all collapsed
-    before anything is compared.
+    Test 2 catches the name inside a longer string; test 3 catches a path that
+    reaches a protected file by another route, since ".." , "~" and symlinks are
+    all collapsed before anything is compared. Neither covers the other.
     """
     home = guard_home()
     protected_dirs = [_resolve_quietly(home)]
     protected_files = [_resolve_quietly(Path(p)) for p in (task_path, policy_path)]
+    protected_names = _protected_substrings(task_path, policy_path)
 
     for text in _strings_in(arguments):
         if mentions_approval_port(text):
             return f"it names the approval page port {APPROVAL_PORT}"
+
+        for name, reason in protected_names:
+            if name in text:
+                return reason
 
         candidate = _resolve_quietly_text(text)
         if candidate is None:

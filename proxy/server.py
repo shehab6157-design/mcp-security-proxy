@@ -60,6 +60,44 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         return yaml.safe_load(f)
 
 
+def safe_decide(
+    agent_id: str,
+    tool_name: str,
+    arguments: Any,
+    *,
+    payload_size: int,
+    task_path: str | Path,
+    policy_path: str | Path,
+    baseline_path: str | Path,
+    known_jobs_path: str | Path,
+) -> gate.Decision:
+    """gate.decide, but a gate that cannot decide refuses instead of raising.
+
+    An exception out of the gate must never become an unlogged call. Before
+    this, an input the gate could not parse left the call unforwarded - which is
+    safe - but also left no line in the audit log at all, which is the one
+    outcome a tamper-evident log exists to make impossible. Now the failure
+    itself is the decision, and it is written down like any other.
+    """
+    try:
+        return gate.decide(
+            agent_id,
+            tool_name,
+            arguments,
+            now=datetime.now(timezone.utc),
+            payload_size=payload_size,
+            task_path=task_path,
+            policy_path=policy_path,
+            baseline_path=baseline_path,
+            known_jobs_path=known_jobs_path,
+        )
+    except Exception as exc:  # noqa: BLE001 - deliberately everything
+        log.exception("the gate raised while deciding %s", tool_name)
+        return gate.Decision(
+            gate.BLOCK, f"the gate could not decide ({type(exc).__name__}: {exc})"
+        )
+
+
 async def run_proxy(config: dict[str, Any]) -> None:
     agent_id = config["agent_id"]
     downstream_cfg = config["downstream"]
@@ -136,11 +174,10 @@ async def run_proxy(config: dict[str, Any]) -> None:
                 policy_path=policy_path,
             )
 
-        decision = gate.decide(
+        decision = safe_decide(
             agent_id,
             params.name,
             arguments,
-            now=datetime.now(timezone.utc),
             payload_size=size,
             task_path=task_path,
             policy_path=policy_path,
@@ -211,7 +248,15 @@ async def run_proxy(config: dict[str, Any]) -> None:
             # Not fatal: the proxy keeps serving and every "ask" becomes a block.
             log.warning("%s - calls needing a person will be blocked", approvals.unavailable)
         else:
-            log.info("approval page: %s", approvals.address)
+            # Deliberately not the address itself: this log is written on every
+            # start, and the whole point of the secret path is that it is not
+            # written down anywhere an agent might read. tools/lock_task.py
+            # prints it to the human who ran it.
+            log.info(
+                "approval page ready on 127.0.0.1:%d - its address is printed by "
+                "tools/lock_task.py",
+                approvals.port,
+            )
 
         async with stdio_server() as (agent_read, agent_write):
             await server.run(agent_read, agent_write, init_options)
