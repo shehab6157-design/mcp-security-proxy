@@ -899,6 +899,20 @@ def _proxy_config(
     downstream_env: dict[str, str] | None = None,
 ) -> Path:
     config_path = lab.root / "proxy_config.yaml"
+
+    # The proxy runs in another process and reads the real wall clock, so `now`
+    # cannot be injected into it. Its baseline therefore has to be the one that
+    # does not care what time it is - otherwise these tests pass only during the
+    # single hour conftest.BASELINE calls normal, which is exactly the trap the
+    # demo client fell into.
+    from proxy.test_client import demo_baseline
+
+    all_hours = lab.root / "all_hours_baseline.json"
+    all_hours.write_text(
+        json.dumps(demo_baseline(tools=["echo", "get_time", "read_file", "checkout"])),
+        encoding="utf-8",
+    )
+
     config_path.write_text(
         yaml.safe_dump(
             {
@@ -915,7 +929,7 @@ def _proxy_config(
                 "log_path": str(log_path),
                 "task_path": str(lab.task_path),
                 "policy_path": str(lab.policy_path),
-                "baseline_path": str(lab.baseline_path),
+                "baseline_path": str(all_hours),
                 "known_jobs_path": str(lab.known_jobs_path),
                 "approval_port": approval_port,
                 "approval_timeout_seconds": 1,
@@ -1226,7 +1240,12 @@ def test_a_gate_that_raises_becomes_a_block(lab, monkeypatch):
 
 
 def test_safe_decide_passes_a_normal_answer_through(lab):
+    """safe_decide reads the real clock, so it gets the all-hours baseline too."""
     from proxy import server
+    from proxy.test_client import demo_baseline
+
+    all_hours = lab.root / "all_hours_baseline.json"
+    all_hours.write_text(json.dumps(demo_baseline()), encoding="utf-8")
 
     decision = server.safe_decide(
         "dev-test-agent",
@@ -1235,7 +1254,7 @@ def test_safe_decide_passes_a_normal_answer_through(lab):
         payload_size=0,
         task_path=lab.task_path,
         policy_path=lab.policy_path,
-        baseline_path=lab.baseline_path,
+        baseline_path=all_hours,
         known_jobs_path=lab.known_jobs_path,
     )
     assert decision.action == ALLOW
@@ -1424,3 +1443,69 @@ def test_the_documents_say_a_call_can_be_blocked():
 
     assert "Phase 8" in spec
     assert "no longer deferred" in spec
+
+
+# ---------------------------------------------------------------------------
+# the demo client must give the same answer whatever time it is run
+# ---------------------------------------------------------------------------
+
+
+def test_the_demo_baseline_covers_every_hour():
+    """The demo used to read the real detector/baseline.json, which is learned
+    from whatever calls happen to be in the log. A handful made in one sitting
+    teaches it a single active hour, so an ordinary get_time an hour later
+    raised OFF_PATTERN, asked, and timed out - reporting the allowed call as
+    blocked. Correct of the gate, but not a reproducible demo."""
+    from proxy.test_client import AGENT_ID, demo_baseline
+
+    profile = demo_baseline()["agents"][AGENT_ID]
+    assert sorted(profile["active_hours"]) == list(range(24))
+
+
+def test_the_demo_allows_its_allowed_call_at_every_hour(lab):
+    """The real check: walk the clock through all 24 hours and confirm the
+    demo's two calls keep their verdicts."""
+    from proxy.test_client import demo_baseline
+
+    demo_path = lab.root / "demo_baseline.json"
+    demo_path.write_text(json.dumps(demo_baseline()), encoding="utf-8")
+
+    for hour in range(24):
+        when = lab.now.replace(hour=hour)
+
+        allowed = lab.decide(
+            "dev-test-agent", "get_time", {}, now=when, baseline_path=demo_path
+        )
+        assert allowed.action == ALLOW, f"hour {hour}: {allowed.reason}"
+
+        blocked = lab.decide(
+            "dev-test-agent",
+            "read_file",
+            {"path": str(lab.guard_home / "task_key")},
+            now=when,
+            baseline_path=demo_path,
+        )
+        assert blocked.action == BLOCK, f"hour {hour}: {blocked.reason}"
+
+
+def test_the_demo_baseline_still_catches_the_other_two_signals(lab):
+    """Only the hour is neutralised. NEW_TOOL and PAYLOAD_OUTLIER still bite,
+    so the demo is not running with the signal check switched off."""
+    from proxy.test_client import demo_baseline
+
+    # Only "echo" is known here, so get_time is a tool the baseline has never
+    # seen. A capability-tagged tool like checkout would be no use for this:
+    # the task lock refuses it before the signal check ever runs.
+    demo_path = lab.root / "demo_baseline.json"
+    demo_path.write_text(json.dumps(demo_baseline(tools=["echo"])), encoding="utf-8")
+
+    new_tool = lab.decide("dev-test-agent", "get_time", {}, baseline_path=demo_path)
+    assert "NEW_TOOL" in new_tool.reason
+
+    # a payload far outside the range, with the tool itself known
+    full = lab.root / "demo_baseline_full.json"
+    full.write_text(json.dumps(demo_baseline()), encoding="utf-8")
+    big = lab.decide(
+        "dev-test-agent", "get_time", {}, payload_size=99999, baseline_path=full
+    )
+    assert "PAYLOAD_OUTLIER" in big.reason
