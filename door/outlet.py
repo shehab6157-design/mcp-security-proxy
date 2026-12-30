@@ -1,0 +1,312 @@
+"""Lock two: the browser's only way out.
+
+Chrome is started with --proxy-server pointing here, so every http request and
+every https tunnel it wants has to come through this listener, in this process.
+That is what makes the door fail closed. If the guard is killed while lock one
+holds a request paused, Chrome detaches and resumes that request - and finds
+this socket gone. Lock one alone would have let it out; this is the measured
+difference between the trial's two designs.
+
+The rules are short:
+
+  http     a ticket for exactly this method and address must be waiting.
+           Lock one mints one when it releases a request, and it is spent here
+           once. No ticket, 403.
+  CONNECT  for https only the host name is visible, never the path or the
+           method, so a tunnel is judged by host and port alone, against the
+           task lock read again for this very request. Port 8700 never.
+  anything else   403.
+
+HTTP is read with h11 and never parsed by hand. Every connection carries one
+request and is then closed: a kept-alive connection would let a second request
+ride in behind the first one's ticket.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import h11
+
+from proxy.addresses import APPROVAL_PORT, DEFAULT_PORTS, normalize_origin
+
+log = logging.getLogger("mcp_security_proxy.door")
+
+# Headers that belong to one hop and must not be passed on.
+HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+READ_SIZE = 65536
+
+
+@dataclass(frozen=True)
+class Held:
+    """One held request, as the agent is allowed to hear about it."""
+
+    method: str
+    site: str
+    reason: str
+
+
+class Outlet:
+    def __init__(
+        self,
+        *,
+        tickets,
+        read_lock: Callable[[], tuple[object, str | None]],
+        on_held: Callable[[str, str, str, str], None],
+        host: str = "127.0.0.1",
+    ):
+        self.tickets = tickets
+        self.read_lock = read_lock
+        self.on_held = on_held
+        self.host = host
+        self.port: int | None = None
+        self._server: asyncio.AbstractServer | None = None
+
+    async def start(self) -> int:
+        self._server = await asyncio.start_server(self._handle, self.host, 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self.port
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    # -- one connection, one request -------------------------------------
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connection = h11.Connection(h11.SERVER)
+        try:
+            request = await self._read_request(connection, reader)
+            if request is None:
+                return
+            method = request.method.decode("ascii")
+            target = request.target.decode("ascii", "replace")
+
+            if method == "CONNECT":
+                await self._tunnel(connection, reader, writer, target)
+                return
+
+            if self.tickets.spend(method, target):
+                await self._forward(connection, reader, writer, request)
+                return
+
+            self._held(method, target, "lock one never released it")
+            await self._refuse(connection, writer)
+        except (h11.ProtocolError, ConnectionError, asyncio.IncompleteReadError) as exc:
+            log.debug("outlet: %s", exc)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
+
+    async def _read_request(self, connection, reader) -> h11.Request | None:
+        while True:
+            event = connection.next_event()
+            if event is h11.NEED_DATA:
+                connection.receive_data(await reader.read(READ_SIZE))
+                continue
+            if isinstance(event, h11.Request):
+                return event
+            return None
+
+    async def _refuse(self, connection, writer) -> None:
+        writer.write(
+            connection.send(
+                h11.Response(
+                    status_code=403,
+                    headers=[("content-length", "0"), ("connection", "close")],
+                )
+            )
+        )
+        writer.write(connection.send(h11.EndOfMessage()))
+        await writer.drain()
+
+    def _held(self, method: str, address: str, reason: str) -> None:
+        site = normalize_origin(address) or address.split("/", 1)[0]
+        self.on_held(method, address, site, reason)
+
+    # -- https ------------------------------------------------------------
+
+    async def _tunnel(self, connection, reader, writer, target: str) -> None:
+        """A CONNECT tunnel, judged by host and port because that is all there is."""
+        host, _, port_text = target.rpartition(":")
+        port = int(port_text) if port_text.isdigit() else DEFAULT_PORTS["https"]
+        site = f"https://{host.lower()}:{port}"
+
+        if port == APPROVAL_PORT:
+            self.on_held("CONNECT", site, site, f"the approval page port {APPROVAL_PORT}")
+            await self._refuse(connection, writer)
+            return
+
+        lock, lock_error = self.read_lock()
+        if lock_error is not None or lock is None:
+            self.on_held("CONNECT", site, site, f"task lock: {lock_error or 'no task lock'}")
+            await self._refuse(connection, writer)
+            return
+        if site not in lock.sites:
+            self.on_held("CONNECT", site, site, "other site")
+            await self._refuse(connection, writer)
+            return
+
+        try:
+            upstream_reader, upstream_writer = await asyncio.open_connection(host, port)
+        except OSError:
+            await self._refuse(connection, writer)
+            return
+
+        writer.write(
+            connection.send(
+                h11.Response(status_code=200, headers=[], reason=b"Connection Established")
+            )
+        )
+        await writer.drain()
+
+        # h11 has handed the connection over; anything it had already buffered
+        # belongs to the tunnel.
+        trailing, _ = connection.trailing_data
+        if trailing:
+            upstream_writer.write(trailing)
+            await upstream_writer.drain()
+
+        await asyncio.gather(
+            self._pipe(reader, upstream_writer),
+            self._pipe(upstream_reader, writer),
+            return_exceptions=True,
+        )
+        upstream_writer.close()
+
+    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                data = await reader.read(READ_SIZE)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                writer.write_eof()
+            except (ConnectionError, OSError, RuntimeError):
+                pass
+
+    # -- http ---------------------------------------------------------------
+
+    async def _forward(self, connection, reader, writer, request: h11.Request) -> None:
+        """Send a released request on, and bring the answer back."""
+        origin = normalize_origin(request.target.decode("ascii", "replace"))
+        if origin is None:
+            await self._refuse(connection, writer)
+            return
+        scheme, _, authority = origin.partition("://")
+        host, _, port_text = authority.rpartition(":")
+        port = int(port_text)
+
+        target = request.target.decode("ascii", "replace")
+        path = target.partition("://")[2]
+        path = path[path.find("/") :] if "/" in path else "/"
+
+        headers = [
+            (name.decode("ascii"), value.decode("latin-1"))
+            for name, value in request.headers
+            if name.decode("ascii").lower() not in HOP_BY_HOP | {"host"}
+        ]
+        headers = [("host", authority), *headers, ("connection", "close")]
+
+        try:
+            upstream_reader, upstream_writer = await asyncio.open_connection(host, port)
+        except OSError:
+            writer.write(
+                connection.send(
+                    h11.Response(
+                        status_code=502,
+                        headers=[("content-length", "0"), ("connection", "close")],
+                    )
+                )
+            )
+            writer.write(connection.send(h11.EndOfMessage()))
+            await writer.drain()
+            return
+
+        upstream = h11.Connection(h11.CLIENT)
+        upstream_writer.write(
+            upstream.send(
+                h11.Request(method=request.method, target=path, headers=headers)
+            )
+        )
+        await self._relay_body(connection, reader, upstream, upstream_writer)
+        await upstream_writer.drain()
+
+        await self._relay_answer(upstream, upstream_reader, connection, writer)
+        upstream_writer.close()
+
+    async def _relay_body(self, connection, reader, upstream, upstream_writer) -> None:
+        while True:
+            event = connection.next_event()
+            if event is h11.NEED_DATA:
+                connection.receive_data(await reader.read(READ_SIZE))
+                continue
+            if isinstance(event, h11.Data):
+                upstream_writer.write(upstream.send(h11.Data(data=bytes(event.data))))
+                continue
+            break
+        upstream_writer.write(upstream.send(h11.EndOfMessage()))
+
+    async def _relay_answer(self, upstream, upstream_reader, connection, writer) -> None:
+        sent_response = False
+        while True:
+            event = upstream.next_event()
+            if event is h11.NEED_DATA:
+                data = await upstream_reader.read(READ_SIZE)
+                upstream.receive_data(data)
+                if not data:
+                    break
+                continue
+            if isinstance(event, h11.InformationalResponse):
+                continue
+            if isinstance(event, h11.Response):
+                headers = [
+                    (name.decode("ascii"), value.decode("latin-1"))
+                    for name, value in event.headers
+                    if name.decode("ascii").lower() not in HOP_BY_HOP
+                ]
+                writer.write(
+                    connection.send(
+                        h11.Response(
+                            status_code=event.status_code,
+                            headers=[*headers, ("connection", "close")],
+                            reason=event.reason,
+                        )
+                    )
+                )
+                sent_response = True
+                continue
+            if isinstance(event, h11.Data):
+                writer.write(connection.send(h11.Data(data=bytes(event.data))))
+                continue
+            break
+
+        if sent_response:
+            writer.write(connection.send(h11.EndOfMessage()))
+        await writer.drain()

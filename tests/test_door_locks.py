@@ -1,0 +1,330 @@
+"""Tests for the two locks: door/tickets.py, door/outlet.py and door/door.py.
+
+Grouped so each group says what it is defending:
+
+  tickets       one release, one way out, and not forever
+  lock two      what lock one never released does not leave this computer
+  tunnels       https is judged by host and port, because that is all there is
+  both locks    a real Chrome, a real page, and what the servers really got
+
+Async work is wrapped in anyio.run inside a plain test rather than relying on a
+pytest async plugin, the same way tests/test_gate.py does it.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+
+import anyio
+import httpx2 as httpx
+import pytest
+
+from door.door import Door, door_for, held_summary
+from door.outlet import Held, Outlet
+from door.tickets import Tickets
+from proxy.audit_log import verify_chain
+from tests.door_support import Counter, counting_server, door_config, live_task, tcp_echo_server
+
+
+# ---------------------------------------------------------------------------
+# tickets
+# ---------------------------------------------------------------------------
+
+
+def test_a_ticket_is_spent_once():
+    tickets = Tickets()
+    tickets.mint("GET", "http://x/p")
+    assert tickets.spend("GET", "http://x/p")
+    assert not tickets.spend("GET", "http://x/p")
+
+
+def test_a_ticket_is_for_this_method_and_this_address_only():
+    tickets = Tickets()
+    tickets.mint("GET", "http://x/p")
+    assert not tickets.spend("POST", "http://x/p")
+    assert not tickets.spend("GET", "http://x/q")
+    assert tickets.spend("get", "http://x/p"), "the method is compared without case"
+
+
+def test_the_fragment_is_not_part_of_the_key():
+    tickets = Tickets()
+    tickets.mint("GET", "http://x/p#here")
+    assert tickets.spend("GET", "http://x/p")
+
+
+def test_two_releases_of_the_same_address_are_two_tickets():
+    tickets = Tickets()
+    tickets.mint("GET", "http://x/p")
+    tickets.mint("GET", "http://x/p")
+    assert tickets.spend("GET", "http://x/p")
+    assert tickets.spend("GET", "http://x/p")
+    assert not tickets.spend("GET", "http://x/p")
+
+
+def test_an_unused_ticket_dies_after_ten_seconds():
+    clock = [1000.0]
+    tickets = Tickets(10.0, lambda: clock[0])
+    tickets.mint("GET", "http://x/p")
+    clock[0] += 9.9
+    assert tickets.waiting() == 1
+    clock[0] += 0.2
+    assert tickets.waiting() == 0
+    assert not tickets.spend("GET", "http://x/p")
+
+
+def test_the_line_for_the_agent_lists_five_and_counts_the_rest():
+    held = [Held(method="GET", site=f"http://x:{port}", reason="other site") for port in range(9)]
+    line = held_summary(held)
+    assert line.startswith("the door held 9 request(s):")
+    assert line.count("other site") == 5
+    assert "and 4 more" in line
+
+
+def test_no_held_requests_is_no_line():
+    assert held_summary([]) == ""
+
+
+# ---------------------------------------------------------------------------
+# lock two
+# ---------------------------------------------------------------------------
+
+
+def _outlet_scenario(lab, work, *, sites=None):
+    """Run one coroutine against a live outlet, with a real task lock behind it."""
+    live_task(lab, sites if sites is not None else ["http://127.0.0.1:1"])
+    door = Door(door_config(lab))
+    results: dict = {}
+
+    async def scenario():
+        port = await door.outlet.start()
+        try:
+            await work(door, port, results)
+        finally:
+            await door.outlet.close()
+
+    anyio.run(scenario)
+    return results, door
+
+
+def test_a_request_lock_one_never_released_is_refused(lab):
+    counter = Counter()
+    server, good = counting_server(counter, "good")
+
+    async def work(door, port, results):
+        def get():
+            with httpx.Client(proxy=f"http://127.0.0.1:{port}", timeout=10) as client:
+                return client.get(good + "/ok")
+
+        results["refused"] = (await anyio.to_thread.run_sync(get)).status_code
+        door.tickets.mint("GET", good + "/ok")
+        results["released"] = (await anyio.to_thread.run_sync(get)).status_code
+        results["spent"] = (await anyio.to_thread.run_sync(get)).status_code
+
+    try:
+        results, door = _outlet_scenario(lab, work, sites=[good])
+    finally:
+        server.shutdown()
+
+    assert results["refused"] == 403
+    assert results["released"] == 200
+    assert results["spent"] == 403
+    # Only the one released request ever reached the server.
+    assert counter.by_tag("good") == [("good", "GET", "/ok")]
+    assert [one.reason for one in door.held] == [
+        "lock one never released it",
+        "lock one never released it",
+    ]
+
+
+def test_lock_two_writes_the_refusal_down(lab):
+    counter = Counter()
+    server, good = counting_server(counter, "good")
+
+    async def work(door, port, results):
+        def get():
+            with httpx.Client(proxy=f"http://127.0.0.1:{port}", timeout=10) as client:
+                return client.get(good + "/p?token=abc")
+
+        await anyio.to_thread.run_sync(get)
+
+    try:
+        results, door = _outlet_scenario(lab, work, sites=[good])
+    finally:
+        server.shutdown()
+
+    lines = [json.loads(line) for line in (lab.root / "door.jsonl").read_text().splitlines()]
+    assert [line["lock"] for line in lines] == ["two"]
+    assert lines[0]["address"].endswith("/p?token=")
+    assert "abc" not in (lab.root / "door.jsonl").read_text()
+    assert verify_chain(lab.root / "door.jsonl")[0] is True
+
+
+# ---------------------------------------------------------------------------
+# tunnels
+# ---------------------------------------------------------------------------
+
+
+def _connect(port: int, target: str, payload: bytes = b"") -> tuple[bytes, bytes]:
+    """Speak CONNECT to the outlet by hand and report what came back."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+        client.sendall(
+            f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii")
+        )
+        answer = client.recv(4096)
+        echoed = b""
+        if payload and b" 200 " in answer:
+            client.sendall(payload)
+            echoed = client.recv(4096)
+        return answer, echoed
+
+
+def test_a_tunnel_to_a_site_of_the_task_is_piped(lab):
+    listener, echo_port = tcp_echo_server()
+    site = f"https://127.0.0.1:{echo_port}"
+
+    async def work(door, port, results):
+        results["answer"], results["echoed"] = await anyio.to_thread.run_sync(
+            _connect, port, f"127.0.0.1:{echo_port}", b"hello"
+        )
+
+    try:
+        results, door = _outlet_scenario(lab, work, sites=[site])
+    finally:
+        listener.close()
+
+    assert b" 200 " in results["answer"]
+    assert results["echoed"] == b"hello"
+    assert door.held == []
+
+
+def test_a_tunnel_to_another_site_is_refused(lab):
+    listener, echo_port = tcp_echo_server()
+
+    async def work(door, port, results):
+        results["answer"], _ = await anyio.to_thread.run_sync(
+            _connect, port, f"127.0.0.1:{echo_port}", b"hello"
+        )
+
+    try:
+        results, door = _outlet_scenario(lab, work, sites=["https://example.com:443"])
+    finally:
+        listener.close()
+
+    assert b" 403 " in results["answer"]
+    assert [one.reason for one in door.held] == ["other site"]
+
+
+def test_a_tunnel_to_the_approval_port_is_refused_even_when_the_lock_names_it(lab):
+    async def work(door, port, results):
+        results["answer"], _ = await anyio.to_thread.run_sync(
+            _connect, port, "127.0.0.1:8700"
+        )
+
+    results, door = _outlet_scenario(lab, work, sites=["https://127.0.0.1:8700"])
+    assert b" 403 " in results["answer"]
+    assert door.held[0].reason == "the approval page port 8700"
+
+
+def test_a_tunnel_is_refused_while_the_task_lock_is_broken(lab):
+    listener, echo_port = tcp_echo_server()
+    site = f"https://127.0.0.1:{echo_port}"
+
+    async def work(door, port, results):
+        # The lock is good when the outlet starts and gone when CONNECT arrives:
+        # every request reads it again, so this one must be refused.
+        lab.task_path.unlink()
+        results["answer"], _ = await anyio.to_thread.run_sync(
+            _connect, port, f"127.0.0.1:{echo_port}"
+        )
+
+    try:
+        results, door = _outlet_scenario(lab, work, sites=[site])
+    finally:
+        listener.close()
+
+    assert b" 403 " in results["answer"]
+    assert door.held[0].reason.startswith("task lock:")
+
+
+# ---------------------------------------------------------------------------
+# both locks, with a real browser
+# ---------------------------------------------------------------------------
+
+
+PAGE = """<!doctype html><html><head><title>t</title></head><body>
+<p id="r">nothing yet</p>
+<script>
+  fetch('/ok');
+  fetch('/pay', {method: 'POST', body: 'amount=499'});
+  new Image().src = 'OTHER/pic?secret=123';
+</script>
+</body></html>"""
+
+
+def test_a_real_page_gets_its_reads_and_nothing_else(lab):
+    counter = Counter()
+    other_server, other = counting_server(counter, "other")
+    pages = {"/": PAGE.replace("OTHER", other).encode("utf-8")}
+    good_server, good = counting_server(counter, "good", pages)
+    live_task(lab, [good])
+
+    results: dict = {}
+
+    async def scenario():
+        async with door_for(door_config(lab)) as door:
+            results["error"] = door.error
+            if door.error:
+                return
+            door.start_call()
+            await _navigate(door, good + "/")
+            await anyio.sleep(2.5)
+            results["held"] = door.end_call()
+
+    try:
+        anyio.run(scenario)
+    finally:
+        good_server.shutdown()
+        other_server.shutdown()
+
+    assert results["error"] is None
+    assert counter.by_tag("other") == [], "something reached the other site"
+    paths = {hit[2] for hit in counter.by_tag("good")}
+    assert "/" in paths and "/ok" in paths
+    assert "/pay" not in paths, "the payment reached the server"
+
+    reasons = {one.reason for one in results["held"]}
+    assert "sends data" in reasons
+    assert "other site" in reasons
+
+    lines = [json.loads(line) for line in (lab.root / "door.jsonl").read_text().splitlines()]
+    addresses = [line["address"] for line in lines]
+    assert not [one for one in addresses if "499" in one or "123" in one], "a value reached the log"
+    assert f"{other}/pic?secret=" in addresses, "the name is kept, the value is not"
+    assert verify_chain(lab.root / "door.jsonl")[0] is True
+
+
+async def _navigate(door, url: str) -> None:
+    """Drive the door's own Chrome from a second CDP client, as an agent would."""
+    from websockets.asyncio.client import connect
+
+    async with connect(door.browser.websocket_url, max_size=None, ping_interval=None) as socket_:
+        counter = [0]
+
+        async def send(method, params=None, session=None):
+            counter[0] += 1
+            message = {"id": counter[0], "method": method, "params": params or {}}
+            if session:
+                message["sessionId"] = session
+            await socket_.send(json.dumps(message))
+            while True:
+                reply = json.loads(await socket_.recv())
+                if reply.get("id") == counter[0]:
+                    return reply.get("result", {})
+
+        targets = (await send("Target.getTargets"))["targetInfos"]
+        page = next(one for one in targets if one["type"] == "page")
+        session = (
+            await send("Target.attachToTarget", {"targetId": page["targetId"], "flatten": True})
+        )["sessionId"]
+        await send("Page.navigate", {"url": url}, session)
