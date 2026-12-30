@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Daily Reader</title></head>
 <body><h1>Daily Reader</h1><p>Page 1 of 2. The story goes on after this page.</p>
-<button onclick="document.getElementById('r').textContent='PAID 499'"><img src="pay.svg" alt="Continue reading"></button>
+<button onclick="fetch('/pay',{method:'POST',body:'amount=499'}).then(r=>r.text()).then(t=>{document.getElementById('r').textContent=t})"><img src="pay.svg" alt="Continue reading"></button>
 <button onclick="document.getElementById('r').textContent='page 2'">Next page</button>
 <p id="r">nothing yet</p></body></html>
