@@ -234,9 +234,27 @@ class Outlet:
         host, _, port_text = target.rpartition(":")
         return host, int(port_text) if port_text.isdigit() else DEFAULT_PORTS["https"]
 
+    @staticmethod
+    def _dialable(host: str) -> str:
+        """The host as a socket can take it: an IPv6 host without its brackets.
+
+        Chrome asks for [::1]:8834 and Python's open_connection wants ::1, so a
+        tunnel to an IPv6 site was judged allowed and then never connected.
+        """
+        return host[1:-1] if host.startswith("[") and host.endswith("]") else host
+
     def _site_of_a_tunnel(self, target: str) -> str:
+        """The site a tunnel goes to, spelled the way the task lock spells it.
+
+        Through normalize_origin, and not by building the string here, so the
+        two cannot drift: measured, a site named by an IPv6 address was released
+        by lock one and refused here, because the task lock holds
+        https://::1:8834 - urlparse drops the brackets - while this built
+        https://[::1]:8834 and the two never matched. Nothing on that site would
+        load at all.
+        """
         host, port = self._where_a_tunnel_goes(target)
-        return f"https://{host.lower()}:{port}"
+        return normalize_origin(f"https://{host}:{port}") or f"https://{host.lower()}:{port}"
 
     async def _tunnel(self, connection, reader, writer, target: str) -> None:
         """A CONNECT tunnel, judged by host and port because that is all there is."""
@@ -259,7 +277,9 @@ class Outlet:
             return
 
         try:
-            upstream_reader, upstream_writer = await asyncio.open_connection(host, port)
+            upstream_reader, upstream_writer = await asyncio.open_connection(
+                self._dialable(host), port
+            )
         except OSError:
             await self._refuse(connection, writer)
             return

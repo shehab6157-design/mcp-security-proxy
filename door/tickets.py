@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable
 
 from door.rule import without_userinfo
+from proxy.addresses import DEFAULT_PORTS
 
 TICKET_SECONDS = 10.0
 
@@ -33,6 +34,38 @@ def request_key(method: str, address: str) -> tuple[str, str]:
     part because Chrome drops that before lock two ever sees the request.
     """
     return method.upper(), without_userinfo(address.split("#", 1)[0])
+
+
+def address_inside_a_tunnel(host: str, port: int, target: str) -> str:
+    """The address a request read inside an https tunnel goes by.
+
+    It has to be the very string lock one minted, or an allowed read turns into
+    a 403 and a page that will not load. The obvious formula - scheme, host,
+    colon, port, path - is wrong for every site on the default port: measured,
+    Chrome reports https://localhost/s40/x to lock one, with no port at all,
+    while asking the tunnel for localhost:443.
+
+    So: the host lower-cased, the port spelled out only when it is not 443, and
+    the request target exactly as it arrived. Measured over 27 shapes on Chrome
+    160.0.8195.19, with the request line read at the site: 27 of 27 gave the key
+    lock one had minted - dot and dot-dot segments, escaped dot-dot, a
+    backslash, double slashes, spaces, accented letters, escapes in both cases,
+    a broken escape, semicolons, an empty query, a fragment, a tab, a newline,
+    3000 letters, ^ { } | and a backtick, an address inside a query, and a host
+    with a dot at its end.
+
+    The host is not touched beyond lower-casing. A trailing dot is kept, because
+    Chrome keeps it in both the address it reports and the host it asks the
+    tunnel for; and an IPv6 host keeps its brackets, because that is the form
+    Chrome reports. Note that the SITE string a tunnel is judged by is a
+    different thing, and is built with normalize_origin - which strips those
+    brackets. Both are right: one is compared with the task lock, the other with
+    a ticket.
+    """
+    where = host.lower()
+    if port != DEFAULT_PORTS["https"]:
+        where = f"{where}:{port}"
+    return f"https://{where}{target}"
 
 
 class Tickets:
