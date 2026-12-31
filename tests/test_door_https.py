@@ -36,12 +36,12 @@ import anyio
 import pytest
 import yaml
 
-from door.browser import newest_chromium
 from door.door import door_for
 from tests.door_support import (
     Counter,
     alive,
     children_of,
+    chrome_with_the_test_certificate,
     counting_server,
     kill_tree,
     self_signed_certificate,
@@ -80,22 +80,6 @@ on('theirs', () => talk('THEIRS'));
 
 def _text(result) -> str:
     return "\n".join(part.text for part in result.content if getattr(part, "text", None))
-
-
-def _chrome_wrapper(directory: Path) -> Path:
-    """Two lines, and exec, so the running process really is Chrome.
-
-    Without exec the shell would stay in between, and PR_SET_PDEATHSIG - which
-    the door sets on the process it starts - would belong to the shell instead
-    of to the browser.
-    """
-    wrapper = directory / "chrome-with-the-test-certificate"
-    wrapper.write_text(
-        f'#!/bin/sh\nexec "{newest_chromium()}" --ignore-certificate-errors "$@"\n',
-        encoding="utf-8",
-    )
-    wrapper.chmod(0o755)
-    return wrapper
 
 
 def _https_site(counter: Counter, certificate, extra_pages: dict[str, bytes], ours, theirs):
@@ -142,7 +126,7 @@ async def _press(session, door, counter: Counter, site: str, label: str) -> dict
 def pressed_on_https(lab, tmp_path, monkeypatch) -> dict:
     if not CLI.exists():
         pytest.skip("the Playwright MCP tool is not installed")
-    monkeypatch.setenv("CHROME", str(_chrome_wrapper(tmp_path)))
+    monkeypatch.setenv("CHROME", str(chrome_with_the_test_certificate(tmp_path)))
 
     certificate = self_signed_certificate(tmp_path)
     counter = Counter()
@@ -323,7 +307,7 @@ def test_a_killed_guard_lets_nothing_out_on_https(lab, tmp_path):
     if not CLI.exists():
         pytest.skip("the Playwright MCP tool is not installed")
 
-    chrome = _chrome_wrapper(tmp_path)
+    chrome = chrome_with_the_test_certificate(tmp_path)
     certificate = self_signed_certificate(tmp_path)
     counter = Counter()
     probe, site = counting_server(counter, "site", certificate=certificate, host="localhost")

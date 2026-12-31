@@ -282,6 +282,27 @@ def wss_counter(
     return f"{host}:{where['port']}"
 
 
+def chrome_with_the_test_certificate(directory: Path) -> Path:
+    """A two-line wrapper that adds --ignore-certificate-errors.
+
+    exec, so the running process really is Chrome: without it the shell would
+    stay in between, and PR_SET_PDEATHSIG - which the door sets on the process
+    it starts - would belong to the shell instead of to the browser.
+
+    A wrapper rather than a config key for extra browser flags, which would be a
+    way to hand a real run any flag at all.
+    """
+    from door.browser import newest_chromium
+
+    wrapper = directory / "chrome-with-the-test-certificate"
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{newest_chromium()}" --ignore-certificate-errors "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
 def self_signed_certificate(directory: Path, host: str = "localhost") -> tuple[Path, Path]:
     """A certificate for one local host name, so a test can serve https.
 
