@@ -1,7 +1,7 @@
 """The local Approve / Deny page, served at a secret address on 127.0.0.1.
 
 When proxy/gate.py answers "ask", the call stops here and waits. A human opens
-the address that tools/lock_task.py printed, sees what the agent wants to do,
+the address that python -m tools.lock_task printed, sees what the agent wants to do,
 and presses Approve or Deny. No answer within 60 seconds blocks the call.
 
 WHY THE ADDRESS IS SECRET

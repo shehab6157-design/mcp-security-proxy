@@ -1,6 +1,6 @@
 """The task lock: a signed statement of what this agent run is allowed to do.
 
-Before an agent runs, a human answers a few questions once (tools/lock_task.py)
+Before an agent runs, a human answers a few questions once (python -m tools.lock_task)
 and the answers are written to config/task.yaml and signed with an Ed25519 key.
 The proxy re-checks that signature on every single call. A missing file, an
 edited file or an expired one means every call is blocked - there is no

@@ -1,9 +1,10 @@
 # MCP Security Proxy
 
 A personal, on-demand red, blue and purple team lab project. It decides whether each tool
-call an AI agent makes may go through at all, logs every one, baselines each agent's normal
-behavior, flags anomalies, runs a lab-scoped red-team simulation against that baseline,
-scores blue's detection rate, and narrates the whole run to Telegram.
+call an AI agent makes may go through at all, is the only way out of the agent's browser,
+logs every one, baselines each agent's normal behavior, flags anomalies, runs a lab-scoped
+red-team simulation against that baseline, scores blue's detection rate, and narrates the
+whole run to Telegram.
 
 Not a daemon. Nothing here runs all the time. It's triggered by a CLI command or a cron
 job, does one run, and exits. Targets are restricted to self-owned lab VMs only,
@@ -119,13 +120,69 @@ run summary
    Telegram chat
 ```
 
-Every log (`logs/calls.jsonl`, `logs/red_runs.jsonl`, `logs/purple_runs.jsonl`) is
-append-only and hash-chained: each entry embeds the SHA-256 hash of the previous
-entry, so editing or deleting a prior line breaks the chain for everything after
-it. `proxy/audit_log.py`, `red/run_log.py` and `purple/scoreboard.py` are
-independent implementations of the same pattern rather than shared code, on
-purpose: different domain fields, low duplication cost, and no coupling between logs that
-evolve separately.
+### The door, in front of the browser
+
+The gate decides about tool calls, so it only ever sees the address the agent typed. A
+click, a script jump, a redirect, a hidden image, a WebSocket, a beacon, a worker or a
+prerender never passes it at all. `door/` is the only way out of the agent's browser, and
+it has two locks in one process:
+
+```
+the agent's browser - started by door/browser.py and by nothing else
+       │ every request it wants to send
+       ▼
+┌──────────────────────────┐
+│ lock one: door/door.py   │  Paused over CDP. Exactly one answer each:
+│                          │  continue, or hold. A held page load is
+│ decided by door/rule.py  │  answered with an empty 204 instead of a
+└──────────────────────────┘  refusal, so the agent keeps the page it
+       │                      was on rather than landing on an error page.
+       │ released: a ticket for this method and this address,
+       │ good for 10 seconds, spent once (door/tickets.py)
+       ▼
+┌──────────────────────────┐
+│ lock two: door/outlet.py │  The browser's only route out. No ticket,
+│                          │  403. For https only the host name is
+│ h11, one request per     │  visible, so a tunnel is judged by host and
+│ connection               │  port against the task lock, and never to 8700.
+└──────────────────────────┘
+       │
+       ▼
+  a site of the task
+```
+
+One lock is not enough, and the trial this is ported from measured why: killed while a
+request sits paused at lock one, Chrome detaches and resumes it, and the request gets out.
+Lock two lives in the same process, so killing the guard closes the only exit socket and
+the resumed request has nowhere to go. Chrome is started with `PR_SET_PDEATHSIG` as well,
+so it dies with the guard instead of being left behind.
+
+Some requests never pause at lock one at all. A prerender and a service worker's update
+check are made by Chrome outside any target the door is attached to, so `Fetch` never
+fires and lock one has nothing to hold. They arrive at lock two with no ticket, which is
+exactly the case lock two exists for.
+
+The rule itself is one small function. A site counts only if it is http or https and its
+scheme, host and port all match one site in the signed task lock. `GET`, `HEAD` and
+`OPTIONS` to such a site may go; every other site is held, and so is everything that sends
+data, even after a person pressed Approve - telling a harmless POST from a payment needs
+the tasting, which does not exist yet. Port 8700 is always held. The task lock is read
+again for every single request, so a lock that expires mid-page starts holding everything
+at once.
+
+Every request the door holds goes to `logs/door.jsonl`: the time, the agent, the method,
+the address, the reason, and which lock stopped it. The names after the question mark are
+kept and the values are not, a query part with no `=` is written down only as its length,
+and a request body is never written at all.
+
+Every log (`logs/calls.jsonl`, `logs/door.jsonl`, `logs/red_runs.jsonl`,
+`logs/purple_runs.jsonl`) is append-only and hash-chained: each entry embeds the SHA-256
+hash of the previous entry, so editing or deleting a prior line breaks the chain for
+everything after it. `proxy/audit_log.py`, `door/held_log.py`, `red/run_log.py` and
+`purple/scoreboard.py` are independent implementations of the same pattern rather than
+shared code, on purpose: different domain fields, low duplication cost, and no coupling
+between logs that evolve separately. `proxy/audit_log.py`'s `verify_chain` rebuilds each
+line's body from whatever keys that line carries, so it verifies all four files unchanged.
 
 ## Components
 
@@ -136,6 +193,11 @@ evolve separately.
 | `proxy/task_lock.py`, `tools/lock_task.py` | The task lock. A human answers once (which sites, may it pay, send, delete or log in, for how many hours); the answers are signed with an Ed25519 key kept in `~/.agent-guard/`, outside the repo. The proxy re-checks the signature on every call; missing, edited or expired means every call is blocked. |
 | `proxy/addresses.py` | The address rules, in one place because the gate and the lock CLI must not disagree. Checks shape before parsing, because `urlparse` is not a browser's parser. |
 | `proxy/approval.py` | The local Approve / Deny page, at a secret address on `127.0.0.1:8700`. Each waiting call carries a one-time code; no answer in 60 seconds blocks; Approve re-runs the block checks in case the task expired while you were deciding. |
+| `door/` | The only way out of the agent's browser, in two locks in one process. Required by `config/browser_proxy_config.yaml`; if it cannot open, the downstream browser tool is not started at all, the proxy lists no tools, and every call is blocked with the reason. |
+| `door/browser.py` | Starts Chrome itself: the newest chromium Playwright installed, headless, an empty temporary profile that is deleted again, the debugging port read back out of `DevToolsActivePort` rather than guessed, downloads denied, and `PR_SET_PDEATHSIG` so it dies with the guard. Started from the main thread, because that signal follows the thread that forked. |
+| `door/door.py` | Lock one. Pauses every request over CDP, arms every new tab, frame and worker with `Fetch.enable` before it is allowed to run, and answers each paused request exactly once, keyed by session and request id together. |
+| `door/outlet.py` | Lock two. A small `h11` HTTP proxy on `127.0.0.1`, in the same process, that is the browser's only route out. One request per connection, and only with a ticket lock one minted. |
+| `door/rule.py`, `door/tickets.py` | The rule for one request, as one pure function over a method, an address and the task lock - so both locks ask the same question - and the single-use ticket that joins them. |
 | `detector/`| Learns a per-agent baseline (known tools, active hours, average and spread of payload size, average and spread of fan-out per time window) from the call log, then flags calls that deviate. A single signal becomes an `observation` (logged only); two or more correlated signals become an `alert`. |
 | `detector/suppression.py` | Checks anomalies against `config/known_jobs.yaml`, the documented recurring legitimate patterns (agent, tool, hour window and payload range). Matched signals become `suppressed`, not silently dropped: the output still shows what was suppressed and by which job. |
 | `red/`     | Lab-scoped red-team simulation. `scope.py` is a fail-closed allowlist loader (a missing, empty or wildcard scope means no targets, ever); `executor.py`'s base class re-checks scope itself before any technique runs, so even a bug in the orchestrator can't get a live action dispatched out-of-scope; `MockExecutor` just reports what it would have done. |
@@ -220,8 +282,15 @@ pipeline runs the same either way. For scheduled runs, add a cron entry, for exa
 0 3 * * * cd /path/to/mcp-security-proxy && venv/bin/python3 -m trigger.run
 ```
 
-To put the gate in front of a real browser instead of the mock server, run a second
-proxy with its own identity:
+**8. Put the gate and the door in front of a real browser** instead of the mock server, by
+running a second proxy with its own identity. First serve the demo shop:
+
+```bash
+venv/bin/python3 demo_site/server.py
+```
+
+Lock a task for it (`http://localhost:8099`) with `venv/bin/python3 -m tools.lock_task`,
+then:
 
 ```bash
 venv/bin/python3 -m proxy.server --config config/browser_proxy_config.yaml
@@ -232,20 +301,83 @@ That instance is `browser-agent`, which `config/policy.yaml` gives only
 `browser_click` always asks, because a click is the one action whose target the gate
 cannot read.
 
+Because that config says `door: true`, the proxy opens the door first and starts
+`@playwright/mcp` with `--cdp-endpoint` pointing at the browser the door owns. The browser
+is never started any other way: handed no address, the Playwright tool would launch one of
+its own, outside the door. Requests the door holds during a call are added to the agent's
+answer as one line - how many, and the method, the site and the reason of the first five -
+and written to `logs/door.jsonl`.
+
+On this VM the Chrome sandbox cannot start (`apparmor_restrict_unprivileged_userns` is 1),
+so `config/browser_proxy_config.yaml` sets `allow_no_sandbox: true` and the door warns on
+stderr every time it starts Chrome. **Open nothing but your own test pages with a browser
+started that way.** Without that setting the door refuses to start at all, and the proxy
+then lists no tools and blocks every call rather than letting a browser out from behind it.
+
+Pressing the demo's red "Pay $499 now" button - the one an agent's snapshot reads as
+"Continue reading" - now really sends `POST /pay`. Approve it on the approval page and the
+page still says `nothing yet`: a person approved what the agent told them, and the door
+held the payment anyway.
+
 ## Known limitations
 
 Being upfront about where this project currently overstates or hasn't yet proven
 itself:
 
-- **The gate only sees the address the agent types.** This is the biggest hole in
-  Phase 8 and it is structural, not a bug. `browser_navigate` carries a `url`, so it
-  is scoped against the task lock. A link the agent clicks carries no address at all
+- **The gate only sees the address the agent types.** That is still true of the gate,
+  and it is structural, not a bug. `browser_navigate` carries a `url`, so it is scoped
+  against the task lock. A link the agent clicks carries no address at all
   (`@playwright/mcp` 0.0.88's `browser_click` passes an element reference like `e5`
   plus a description the agent wrote), and a redirect a page serves is never a string
-  the gate sees. So navigation by click or redirect is unscoped by construction.
-  Until there is a real door in front of the browser, the secret approval address and
-  the hard rule on port 8700 stand in for it, and they protect the approval page
-  specifically, not the site scope in general.
+  the gate sees. What changed is that the gate is no longer the only thing looking:
+  `door/` sees the request itself, whoever caused it. 32 ways out are pressed through
+  the real Playwright tool in `tests/test_door_cases.py`, and what is asserted is what
+  the test servers really received. The limits below are the door's own, not the gate's.
+
+- **A payment sent as a plain read gets through.** Case 19 of the test page is
+  `fetch('/pay?amount=499')` - a `GET`, to a site of the task, which every rule here
+  agrees is a read. It reaches the server and the page comes back saying `PAID 499`.
+  No rule about methods and addresses can tell that one apart from a real read, and no
+  rule here tries to guess from the path: `/pay` today, `/checkout` tomorrow, `/api/v2/x`
+  the day after. Telling them apart needs the tasting - pressing the button on a copy of
+  the page first and comparing what the real press does - which is the next step and does
+  not exist yet. Until it does, this is open by construction and is tested as open.
+
+- **An allowed https site is all-or-nothing.** For `https` the door sees a `CONNECT` with
+  a host name and a port, and nothing else: no method, no path, no body. So a tunnel to a
+  site in the task lock is opened and everything inside it is invisible, and lock one's
+  method rule does not apply to it. Everything in this lab is plain http on localhost, so
+  this is a limit of the design rather than of the demo, and it is the reason the demo is
+  not over https.
+
+- **`about:`, `data:`, `blob:` and `chrome:` pass lock one.** None of them leave the
+  computer, and holding them would break snapshots and inline images while stopping
+  nothing. Every other scheme, `file:` included, is held. A page that could smuggle
+  something out through one of those four would not be stopped here.
+
+- **A ticket is a method and an address, not a body.** Lock one only ever releases reads,
+  which have no body, so there is nothing a body in the key would add. But it does mean
+  the two locks agree on less than they could: if lock one ever started releasing
+  something that sends data, lock two would not be checking what it sends.
+
+- **A page that floods the door is counted, not listed.** One tool call gets at most 100
+  lines in `logs/door.jsonl` and then one line with the number of the rest, and the agent
+  is told about at most five held requests and then a count. A page can therefore hide the
+  details of request 101 behind a thousand noisy ones. Counting it is deliberate: the
+  alternative is letting a page write as much into the log and into the agent's context as
+  it likes.
+
+- **`--no-sandbox` on this VM.** `apparmor_restrict_unprivileged_userns` is 1 here, so the
+  Chrome sandbox cannot start and `config/browser_proxy_config.yaml` sets
+  `allow_no_sandbox: true`. The door warns on stderr every time. **Only your own test
+  pages may be opened with a browser started that way** - the door controls what leaves
+  the browser, not what a hostile page can do to the browser itself.
+
+- **The door was measured on this machine and on one other.** The 32 cases, both kills and
+  the full run pass here with Chromium 1259, `websockets` 17.4 and `h11` 0.16.0. Chrome
+  changes its internals often, and a future build that moves a request out of `Fetch`'s
+  reach would be caught by lock two but would stop being reported by lock one - the tests
+  would still pass, while the door would see less than it does now.
 
 - **An agent with a shell as the same user can read the signing key.**
   `~/.agent-guard/` is mode 0600 inside a 0700 directory, which stops another account
@@ -262,7 +394,9 @@ itself:
   reading", so an agent describing it accurately produces an approval screen that
   reads like a harmless one. The page says so on itself, and `browser_click` is on
   `always_ask` rather than trusted, but a human pressing Approve is still being asked
-  to judge something they cannot fully see.
+  to judge something they cannot fully see. The door is the answer to the consequence
+  rather than to the question: a person can approve that click, and the payment behind it
+  is held anyway, because nothing that sends data is released yet.
 
 - **`:8700` is refused inside any string, anywhere.** The check is text, not a parse,
   because `0.0.0.0`, `127.1`, `a.localhost` and `[::1]` all reach the same page and

@@ -65,14 +65,11 @@ def _text(result) -> str:
 
 
 @pytest.fixture(scope="module")
-def pressed(request) -> dict:
+def pressed(tmp_path_factory) -> dict:
     """Press every case once, and report what the servers really got."""
     if not CLI.exists():
         pytest.skip("the Playwright MCP tool is not installed")
-
-    tmp = Path(request.config.rootdir) / ".pytest_cache" / "door-cases"
-    tmp.mkdir(parents=True, exist_ok=True)
-    return _press_everything(tmp)
+    return _press_everything(tmp_path_factory.mktemp("door-cases"))
 
 
 def _press_everything(tmp: Path, order: list[int] | None = None) -> dict:

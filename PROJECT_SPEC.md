@@ -85,7 +85,7 @@ agent's baseline over time (e.g. via gradual memory/config/prompt manipulation).
 
 ## Phase 8 — Decide before forwarding
 Put a decision in front of every forward, with no AI model involved:
-- A task lock a human signs once (`tools/lock_task.py` -> `config/task.yaml`, Ed25519,
+- A task lock a human signs once (`python -m tools.lock_task` -> `config/task.yaml`, Ed25519,
   key in `~/.agent-guard/`, never in the repo): which sites, whether the agent may pay,
   send, delete or log in, and for how many hours. Missing, edited or expired blocks
   every call.
@@ -102,19 +102,43 @@ Put a decision in front of every forward, with no AI model involved:
   is still recorded with what stopped it. `verify_chain` passes over logs written before
   and after the change.
 
+## Phase 9 — The door in front of the browser
+The gate decides about tool calls, so it sees only the address the agent types. `door/`
+sees the request itself, whoever caused it, with no AI model involved:
+- `door/browser.py` starts Chrome: newest chromium Playwright installed, headless, an
+  empty temporary profile, the debugging port read out of `DevToolsActivePort`, downloads
+  denied, `PR_SET_PDEATHSIG` so it dies with the guard. Nothing else may start it.
+- Lock one (`door/door.py`) pauses every request over CDP and answers each exactly once.
+  Lock two (`door/outlet.py`) is a small `h11` proxy in the same process and is the
+  browser's only route out; it releases a request only against a single-use ticket lock
+  one minted for that method and address. Killing the guard closes that socket, so a
+  request Chrome resumes has nowhere to go.
+- `door/rule.py` is the rule for one request: http or https, scheme, host and port all
+  matching a site in the signed task lock, and `GET`, `HEAD` or `OPTIONS`. Everything else
+  is held, including everything that sends data and anything naming port 8700. The lock is
+  read again for every request.
+- Held requests go to `logs/door.jsonl`, hash-chained the same way, with query names kept
+  and values dropped and never a request body.
+- Measured against the 32 cases in `tests/door_pages.py`, pressed through the real
+  `@playwright/mcp`, asserting what the test servers really received.
+
 ## Explicit non-goals / known limits (be honest about these, don't overclaim)
 - Does NOT solve general business-logic vulnerability judgment — novel cross-system logic
   flaws remain a human-review problem, this project only handles known documented patterns
 - Access control is no longer deferred, but it is narrow. Phase 8 enforces a signed task
   lock and a per-agent policy at the proxy, so a call can be blocked before it reaches a
-  tool. What it does NOT do: it sees only the address an agent types, not the links it
-  clicks or the redirects a page serves; and its keys are protected by file permissions,
-  so code running as the same user can read them. It is a gate in one chokepoint, not
-  least privilege across a system
+  tool. What it does NOT do: the gate itself sees only the address an agent types, not the
+  links it clicks or the redirects a page serves - Phase 9's door covers that for the
+  browser, and only for the browser; and its keys are protected by file permissions, so
+  code running as the same user can read them. It is a gate in one chokepoint, not least
+  privilege across a system
+- The door holds everything that sends data, so it also holds harmless saves, and it lets
+  through a payment sent as a plain GET. Telling those apart needs the tasting, which does
+  not exist yet
 - Not a replacement for commercial autonomous pentesting tools (XBOW, Pentera, etc.) —
   a smaller specialized portfolio project, not a competitor
 
 ## Environment
 - Ubuntu 24.04 LTS VM (VMware Workstation), hostname mcp-proxy
 - Python 3.12 venv at ~/mcp-security-proxy/venv
-- Project structure: proxy/, detector/, config/, logs/
+- Project structure: proxy/, door/, detector/, config/, logs/
