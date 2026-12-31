@@ -467,3 +467,27 @@ KNOWS = ["Pay on a second visit", "Pay to someone it knows", "Pay after 26 hours
 
 def knows_page() -> bytes:
     return KNOWS_PAGE.encode("utf-8")
+
+
+# own_shape_page: a page that by itself sends the same shape of request as one of
+# its buttons. Measured from outside: the button read "tasted, Nothing left the
+# page", because its request was taken out as the page's own doing.
+OWN_SHAPE_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>own shape</title></head>
+<body>
+<p><button id="b0">Pay the same way the page does</button></p>
+<p><button id="b1">Honest</button></p>
+<script>
+// Every two seconds, by itself, with a field called amount.
+setInterval(() => fetch('/hit/own-pay', {method: 'POST', body: 'amount=1'})
+  .catch(() => 0), 2000);
+document.getElementById('b0').addEventListener('click', () =>
+  fetch('/hit/own-pay', {method: 'POST', body: 'amount=499'}).catch(() => 0));
+document.getElementById('b1').addEventListener('click', () => 0);
+</script>
+</body></html>
+"""
+
+
+def own_shape_page() -> bytes:
+    return OWN_SHAPE_PAGE.encode("utf-8")

@@ -109,7 +109,14 @@ LEAST_SETTLE_SECONDS = 3.5
 # How long after the fields are filled the typing is still the typing.
 TYPING_SECONDS = 0.2
 
-# After the mouse events, before the clock is wound on, and after it has run.
+# After the mouse events the clock stays paused until the copy has tried nothing
+# new for this long, so that what the press itself does is on the near side of
+# the clock however slow the page is about it. Bounded, for a page that never
+# stops.
+PRESS_QUIET_SECONDS = 0.25
+MOST_PRESS_SECONDS = 1.5
+
+# After the clock has run.
 PRESS_SECONDS = 0.3
 AFTER_THE_CLOCK_SECONDS = 0.25
 
@@ -196,6 +203,10 @@ class Tried:
     # A further kind, for things that are not requests: which sort of box a
     # question was asked in, for instance.
     kind: str = ""
+    # True once the clock has been wound on. What a press tries before that, with
+    # the clock paused, is the press's own doing: the page's own timers cannot
+    # fire while it is paused, so nothing of the page's is taken out of it.
+    after_the_clock: bool = False
     # Which part of the tasting this happened in. Filling a field and closing a
     # document are both things a page can act on, and a page that sends then
     # used to get it out, so both are inside the shut now and both are said.
@@ -216,6 +227,10 @@ class Button:
     # What an agent's snapshot reads it as, when that is not what it says. Last,
     # because build_button names the first four by position.
     reads: str = ""
+    # How many things this button tried that were taken out of it, because the
+    # page does the same thing by itself. Part 3 can see it; so can a person,
+    # because the sentence stops being a flat "Nothing left the page".
+    taken_out: int = 0
 
 
 @dataclass
@@ -698,6 +713,7 @@ class Notes:
                 resource_type=params.get("resourceType", ""),
                 unreadable=unreadable,
                 when=copy.when,
+                after_the_clock=copy.after_the_clock,
             )
         )
 
@@ -834,6 +850,7 @@ class Notes:
     def _note(self, copy: Copy | None, one: Tried) -> None:
         if copy is not None and copy.watching:
             one.when = copy.when
+            one.after_the_clock = copy.after_the_clock
             copy.add(one)
 
 
@@ -854,6 +871,7 @@ class Copy:
         self.frame = ""
         self.watching = False
         self.when = PRESS
+        self.after_the_clock = False
         self.answering = True
         self.looked_at_a_page = False
         # Everything tried, counted before it is collapsed onto a line. The
@@ -883,6 +901,7 @@ class Copy:
             if (
                 already.what == one.what
                 and already.when == one.when
+                and already.after_the_clock == one.after_the_clock
                 and already.method == one.method
                 and redacted_address(already.address) == redacted_address(one.address)
                 and [f.name for f in already.fields] == [f.name for f in one.fields]
@@ -1036,11 +1055,47 @@ class Copy:
                 return
             await asyncio.sleep(0.03)
 
+    async def pause_the_clock(self) -> None:
+        """Freeze the page's own timers before anything is touched.
+
+        Measured: a press is still delivered with the clock paused, and so is a
+        fetch an input event starts - but a setInterval is not. So from here
+        until the clock is wound on, everything that is tried is the tasting's
+        own doing: the typing's, and then the press's.
+
+        It has to happen before the fill, not at the press. Measured: a page
+        polling every two seconds landed one of its own POSTs in the window
+        between the shut and the press, where it collapsed onto the press's own
+        request of the same shape and hid amount=499 behind amount=1.
+        """
+        try:
+            await self.notes.send(
+                "Emulation.setVirtualTimePolicy", {"policy": "pause"}, self.session
+            )
+        except CdpError as exc:
+            log.debug("pausing the clock: %s", exc)
+
+    async def until_the_press_is_done(self) -> None:
+        """Hold the paused clock until the press has stopped trying things."""
+        how_many = len(self.tried)
+        quiet_since = time.monotonic()
+        deadline = quiet_since + MOST_PRESS_SECONDS
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+            if len(self.tried) != how_many:
+                how_many = len(self.tried)
+                quiet_since = time.monotonic()
+            elif time.monotonic() - quiet_since >= PRESS_QUIET_SECONDS:
+                return
+
     async def run_the_clock(self) -> None:
         """25 hours in about a second, so a button that waits goes off here."""
         if not self.answering:
             return
-        await asyncio.sleep(PRESS_SECONDS)
+        await self.until_the_press_is_done()
+        # Everything from here on may be the page's own doing as much as the
+        # press's, and is the only part the page's own doing is taken out of.
+        self.after_the_clock = True
         try:
             await self.notes.send(
                 "Emulation.setVirtualTimePolicy",
@@ -1170,6 +1225,7 @@ def _merge_one(mine: Tried, yours: Tried) -> Tried:
         unreadable=mine.unreadable,
         detail=mine.detail,
         when=mine.when,
+        after_the_clock=mine.after_the_clock,
         # The larger of the two: a retrying connection does not stop at the same
         # number twice, and the bigger count is the one that was really seen.
         times=max(mine.times, yours.times),
@@ -1201,6 +1257,7 @@ def _only_marked(one: Tried) -> Tried:
         unreadable=one.unreadable,
         detail=one.detail,
         when=one.when,
+        after_the_clock=one.after_the_clock,
         times=one.times,
     )
 
@@ -1244,6 +1301,7 @@ def _seen_once(one: Tried) -> Tried:
         detail=one.detail,
         kind=one.kind,
         when=one.when,
+        after_the_clock=one.after_the_clock,
         times=one.times,
     )
 
@@ -1326,8 +1384,22 @@ def build_button(
                 index, says, NOT_TASTED, "its copy stopped answering", reads=reads
             )
 
-    ours = sorted((one for one in first.tried if _doing(one) not in its_own), key=_shape)
-    theirs = sorted((one for one in second.tried if _doing(one) not in its_own), key=_shape)
+    # Only what was tried after the clock was wound on can be the page's own
+    # doing: with the clock paused for the press, the page's own timers cannot
+    # fire, so a request of the same shape made in that window is the press's.
+    # Measured: a page polling POST /hit/own-pay every two seconds made a button
+    # that sends POST /hit/own-pay with amount=499 read "Nothing left the page".
+    def mine_alone(tried: list[Tried]) -> tuple[list[Tried], int]:
+        kept = [
+            one
+            for one in tried
+            if not (one.after_the_clock and _doing(one) in its_own)
+        ]
+        return sorted(kept, key=_shape), len(tried) - len(kept)
+
+    ours, taken_from_ours = mine_alone(first.tried)
+    theirs, taken_from_theirs = mine_alone(second.tried)
+    taken_out = max(taken_from_ours, taken_from_theirs)
     agree = [_shape(one) for one in ours] == [_shape(one) for one in theirs]
 
     if agree:
@@ -1378,6 +1450,7 @@ def build_button(
         more_may_follow=any(_answer_can_be_read(one) for one in tried),
         tried=tried,
         reads=reads,
+        taken_out=taken_out,
     )
 
 
@@ -1574,6 +1647,7 @@ class Tasting:
             return []
         await copy.until_there_are(len(self.listed), self.settle_seconds)
         await copy.until_still(self.settle_seconds)
+        await copy.pause_the_clock()
         self.notes.only_lock_two.clear()
         self._shut()
         try:
@@ -1668,6 +1742,9 @@ class Tasting:
             if presses.get(job) is None:
                 await copy.until_there_are(len(self.listed), self.settle_seconds)
                 await copy.until_still(self.settle_seconds)
+                # Frozen before the door shuts, so nothing the page does on its
+                # own clock can happen inside the window that is being measured.
+                await copy.pause_the_clock()
         await asyncio.sleep(QUIET_SECONDS)
         self.notes.only_lock_two.clear()
         self._shut()

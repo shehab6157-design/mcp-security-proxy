@@ -258,6 +258,20 @@ NOTHING = {
     "not sure": "Nothing was seen leaving the page.",
 }
 
+# When something was taken out of a button because the page does the same thing
+# by itself, "nothing left the page" would be a flat claim about a button whose
+# request was simply attributed elsewhere.
+NOTHING_BEYOND = {
+    "tasted": "Nothing left the page beyond what this page also does by itself.",
+    "not sure": "Nothing was seen leaving the page beyond what this page also does by itself.",
+}
+NOTHING_BEYOND_FOR_THE_AGENT = {
+    "tasted": "nothing left the page beyond what this page also does by itself",
+    "not sure": (
+        "nothing was seen leaving the page beyond what this page also does by itself"
+    ),
+}
+
 
 def also_called(button: Any) -> str:
     """The other name a button goes by, when the two do not agree.
@@ -276,7 +290,8 @@ def for_a_person(button: Any, page: str) -> str:
     """Everything that was measured about one button, in plain words."""
     said = what_it_tried(button, page)
     if not said:
-        nothing = NOTHING.get(button.result)
+        which = NOTHING_BEYOND if getattr(button, "taken_out", 0) else NOTHING
+        nothing = which.get(button.result)
         # For "not tasted" there is no "nothing" to report at all: the button was
         # not pressed, so the only true thing to say is why.
         said = [nothing] if nothing else []
@@ -358,7 +373,12 @@ def for_the_agent(button: Any, page: str, task_sites: tuple[str, ...] = ()) -> s
             parts.append("sent something on a live connection")
 
     if not parts:
-        nothing = NOTHING_FOR_THE_AGENT.get(button.result)
+        which = (
+            NOTHING_BEYOND_FOR_THE_AGENT
+            if getattr(button, "taken_out", 0)
+            else NOTHING_FOR_THE_AGENT
+        )
+        nothing = which.get(button.result)
         if nothing:
             parts.append(nothing)
     if your_data:

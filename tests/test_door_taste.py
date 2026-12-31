@@ -1629,3 +1629,50 @@ def test_a_page_can_tell_a_copy_from_a_real_visit(knows, name):
 
 def test_nothing_the_copies_could_not_do_reached_the_server(knows):
     assert loads_only(knows["counter"], "good") == []
+
+
+# ---------------------------------------------------------------------------
+# a press that looks like what the page does anyway
+# ---------------------------------------------------------------------------
+
+
+def test_a_press_shaped_like_the_pages_own_doing_is_still_the_press(tmp_path):
+    """Measured from outside: the button read "tasted, Nothing left the page".
+
+    Its POST /hit/own-pay with amount=499 has the same shape as the POST the page
+    sends itself every two seconds, so it was taken out as the page's own doing.
+    The clock is paused for the press now, so the page's own timers cannot fire
+    in that window and what is tried there is the press's.
+    """
+    counter = Counter()
+    server, site = serving(counter, "good", lambda _: new_pages.own_shape_page())
+    try:
+        page = taste_it(tmp_path, site)
+    finally:
+        server.shutdown()
+
+    paying = by_name(page)["Pay the same way the page does"]
+    sent = [one for one in paying.tried if one.what == "request"]
+    assert sent, f"the press was taken out again: {paying.tried}"
+    assert sent[0].address.endswith("/hit/own-pay")
+    assert [(one.name, one.value) for one in sent[0].fields] == [("amount", "499")]
+    assert not sent[0].after_the_clock, "the press should be on the near side of the clock"
+    said = words.for_a_person(paying, page.url)
+    assert '"amount"="499"' in said, said
+
+    # And the page's own POST is still the page's own doing, said once.
+    assert any("/hit/own-pay" in one.address for one in page.by_itself), page.by_itself
+
+
+def test_a_button_whose_request_was_taken_out_does_not_say_nothing_left(tmp_path):
+    """Whenever something was taken out, the flat sentence would be a false one."""
+    taken = a_button(taken_out=2)
+    assert (
+        words.for_a_person(taken, PAGE)
+        == "Nothing left the page beyond what this page also does by itself."
+    )
+    assert words.for_the_agent(taken, PAGE) == (
+        "nothing left the page beyond what this page also does by itself"
+    )
+    # And with nothing taken out it is still the flat one.
+    assert words.for_a_person(a_button(), PAGE) == "Nothing left the page."
