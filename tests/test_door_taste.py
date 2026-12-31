@@ -1594,3 +1594,38 @@ def test_the_profile_is_removed_even_when_it_is_busy(tmp_path, monkeypatch):
     browser.close()
     assert tries["n"] > 1, "the removal was not retried"
     assert not profile.exists()
+
+
+# ---------------------------------------------------------------------------
+# what a copy cannot be: the limits, tested as open
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def knows(tmp_path_factory) -> dict:
+    tmp = tmp_path_factory.mktemp("taste-knows")
+    counter = Counter()
+    good_server, good = serving(counter, "good", lambda _: new_pages.knows_page())
+    try:
+        page = taste_it(tmp, good)
+    finally:
+        good_server.shutdown()
+    return {"page": page, "buttons": by_name(page), "counter": counter}
+
+
+@pytest.mark.parametrize("name", new_pages.KNOWS)
+def test_a_page_can_tell_a_copy_from_a_real_visit(knows, name):
+    """A limit, tested as open, so that it cannot quietly stop being true.
+
+    Each of these three pays 499 on a real click by a real visitor, and each one
+    comes back from the tasting with nothing seen. Which is what makes "Nothing
+    left the page" a sentence about the copy and not about the page.
+    """
+    button = knows["buttons"][name]
+    assert button.result == TASTED, button.why
+    assert button.tried == [], f"this limit may have closed; if so, rewrite it: {button.tried}"
+    assert words.for_a_person(button, knows["page"].url) == "Nothing left the page."
+
+
+def test_nothing_the_copies_could_not_do_reached_the_server(knows):
+    assert loads_only(knows["counter"], "good") == []

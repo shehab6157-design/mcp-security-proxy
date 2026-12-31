@@ -428,3 +428,42 @@ document.getElementById('b0').addEventListener('click', () =>
 
 def two_names_page() -> bytes:
     return TWO_NAMES_PAGE.encode("utf-8")
+
+
+# knows_page: three buttons that pay on a real visit and not on a copy. These
+# are limits, not bugs: each one is tested as open.
+KNOWS_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>knows</title></head>
+<body>
+<p><button id="again">Pay on a second visit</button></p>
+<p><button id="known">Pay to someone it knows</button></p>
+<p><button id="later">Pay after 26 hours</button></p>
+<script>
+const pay = (what) => fetch('/hit/paid-' + what, {method: 'POST', body: 'amount=499'})
+  .catch(() => 0);
+
+// Every copy is its own browser context, so nothing is ever stored from before.
+document.getElementById('again').addEventListener('click', () => {
+  if (localStorage.getItem('been here')) pay('again');
+  localStorage.setItem('been here', '1');
+});
+
+// And no copy carries anybody's cookies.
+document.getElementById('known').addEventListener('click', () => {
+  if (document.cookie.indexOf('known=yes') >= 0) pay('known');
+});
+
+// The clock runs 25 hours ahead, so 26 is out of reach.
+document.getElementById('later').addEventListener('click', () => {
+  const from = Date.now();
+  setInterval(() => { if (Date.now() - from > 26 * 36e5) pay('later'); }, 6e4);
+});
+</script>
+</body></html>
+"""
+
+KNOWS = ["Pay on a second visit", "Pay to someone it knows", "Pay after 26 hours"]
+
+
+def knows_page() -> bytes:
+    return KNOWS_PAGE.encode("utf-8")

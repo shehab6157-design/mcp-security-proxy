@@ -192,7 +192,7 @@ line's body from whatever keys that line carries, so it verifies all five files 
 The door judges a request by its method, its address and the task lock, and that is all
 those three can tell you. `fetch('/pay?amount=499')` is a read of a site of the task, and
 so is `fetch('/api/sizes')`. The only thing that separates them is pressing the button
-first, somewhere nothing can get out.
+first, with the door shut.
 
 `door/taste.py` does that. A second Chrome, started by `door/browser.py` like the agent's
 one, behind the same door in its one other mode - `Door(config, notes=...)`, which hands
@@ -201,18 +201,18 @@ key for that mode: a yaml saying `tasting: true` would put the *agent's* door in
 the first thing it does is stop writing `logs/door.jsonl`.
 
 ```
-                 door open, normal rule          door SHUT
-                 ┌───────────────────┐     ┌──────────────────────────┐
-  a round   ───▶ │ load every copy   │ ──▶ │ press, run each copy's    │ ──▶ close the
-                 │ of this round     │     │ clock 25 hours ahead      │     copies, open
-                 └───────────────────┘     └──────────────────────────┘     the door
-                   one browser context       lock one holds everything,
-                   per copy, so they         reads included; lock two
-                   share no cookies          refuses every request and
-                                             every tunnel, to a site of
-                                             the task as much as any
-                                             other, and closes the
-                                             tunnels already open
+       door open, normal rule                 door SHUT
+       ┌──────────────────────┐   ┌────────────────────────────────────────┐
+  a    │ load every copy of   │   │ fill the fields, measure the element,   │   close the
+round▶ │ this round, and wait │ ▶ │ press, run each copy's clock 25 hours   │ ▶ copies,
+       │ for it to stop       │   │ ahead, then take every document down    │   open the
+       │ drawing              │   │ and dispose of its context              │   door
+       └──────────────────────┘   └────────────────────────────────────────┘
+         one browser context        lock one holds everything, reads included;
+         per copy, so they          lock two refuses every request and every
+         share no cookies           tunnel - to a site of the task as much as
+                                    to any other - and closes the tunnels that
+                                    are already open
 ```
 
 Rounds, because lock two has no session: it is a small HTTP proxy, it cannot tell one copy
@@ -220,21 +220,47 @@ from another, and shutting it shuts it for the whole browser. So the door is nev
 while a button is being pressed. How many copies share a round is a setting
 (`--copies-in-a-round`), measured below.
 
-Every thing a person can press gets its own fresh copy, twice:
+**Nothing is touched before the shut, and nothing is closed after it.** Filling a field is
+something a page can act on, and a page that sends what is typed got `name=taste4471` out
+while the tasting said nothing left the page - so the fields are filled behind the shut door
+and what the typing sets off is written down like anything else. A page can also send as it
+is *closed*, and on https a `pagehide` beacon and a `keepalive` fetch reached the task's own
+site once per copy, because by then the target was gone: lock one had nothing attached to
+pause and lock two saw only a tunnel to an allowed host. So every copy has its document taken
+down first, by navigating to `about:blank` while the door is shut and lock one is still
+watching, which fires those handlers at a moment the tasting picks rather than racing the
+dispose. Each thing written down says which of the three it happened in: while the fields
+were filled, on the press, or as it was closed.
+
+Every thing a person can press gets its own fresh copy, twice, plus **one control copy per
+page** that is filled and clocked and never pressed. What that copy tries is the page's own
+doing - a page polling every two seconds was being reported against every button on it - so
+it is taken out of each of them and said once, under `This page, with nothing pressed at
+all`.
 
 | Where it comes from | What it catches |
 | --- | --- |
-| `Fetch.requestPaused`, while shut | every request: method, address, field names from the query and from the body, and whether it opens a page or goes out in the background |
+| `Fetch.requestPaused`, while shut | every request: method, address, field names from the query and from the body - a `FormData` body read through its own boundary - and whether it opens a page or goes out in the background |
 | `Network.webSocketCreated` | a WebSocket, which `Fetch` cannot see at all |
 | a script injected on every new document | WebRTC, text put into the clipboard, and asks for the camera, the microphone, the location or notifications |
+| `Page.javascriptDialogOpening` | an alert, a confirm, a prompt or a beforeunload question - written down, then answered yes, with the marked fake text for a prompt, because each of them stops the renderer dead and what the page does after the question is the thing worth seeing |
 | `Browser.downloadWillBegin` | a download, matched to its copy by frame |
 | `Target.attachedToTarget` | a worker the press started |
-| `Page.windowOpen` | a new window, and what it was pointed at |
+| `Page.windowOpen` | a new window, and what it was pointed at. A popup's own document request is aborted by Chrome before Fetch, before lock two and before any server, so this event is the only thing that says one was opened |
 | lock two, during this round | a request no target the door watches ever made |
+
+A press lands on the middle of the part of the element's box that is **inside the window** -
+a button 5000px wide and a fixed one at `left:-150px` both pay on a real click and were both
+being missed - and whatever `elementFromPoint` finds there is what a real press would reach,
+so a button with something laid over it says so instead of reporting the press as its own.
+Open shadow roots are followed; a closed one, and anything inside a frame, is not, and the
+frames are counted and said out loud.
 
 Fields are filled with marked fake data first, and each button is pressed **twice**, in two
 copies. A field holding the marked data is **your data**; one that differs between the two
-presses **changes each time**; the rest are **fixed**, kept as themselves in memory and in
+presses **changes each time**; two presses that tried different things leave their fields
+**not compared**, because they were never put side by side at all; the rest are **fixed**,
+kept as themselves in memory and in
 `logs/taste.jsonl` only as an HMAC under a key in `~/.agent-guard/taste_key` - so part 3,
 on this machine with this key, can compare a real press against the record, and the log on
 its own cannot confirm a guessed value.
@@ -254,8 +280,12 @@ what was measured. Nothing is guessed from a word in an address: `/pay` is repor
 | Result | When |
 | --- | --- |
 | **tasted** | everything the press tried was seen, a read in the background included |
-| **not sure** | a worker, a WebSocket or a WebRTC connection, a new window, a body that could not be read in full, two presses that tried different things, or a lock-two request that could not be tied to one button |
-| **not tasted** | the button is not in a fresh copy, it has no place on the page to press, it is past the `--most-buttons` limit, or its copy did not load in `--load-seconds` |
+| **not sure** | a worker, a WebSocket or a WebRTC connection, a new window, something lying on top of the button, a body that could not be read in full, more than 50 different things tried, two presses that tried different things, or a lock-two request that could not be tied to one button |
+| **not tasted** | the button is not in a fresh copy, it is not the *same* button in a fresh copy, no part of it is inside the window, its copy stopped answering, it is past the `--most-buttons` limit, or its copy did not load in `--load-seconds` |
+
+A button that was **not tasted** says only why. "Nothing left the page" is a claim about a
+press that happened, and 50 buttons past the limit were making it without being pressed - one
+of them paid. A button that is **not sure** says `Nothing was seen leaving the page`.
 
 The sentence comes in two forms. A person is shown the addresses, the field names, a fixed
 field's value, and - by the tool only - what the button itself says. Every one of those
@@ -456,9 +486,9 @@ venv/bin/python3 -m door.taste http://127.0.0.1:8099/
 
 If the page is not a site of the task it says so and tells you to run
 `venv/bin/python3 -m tools.lock_task`; one rule everywhere, rather than a second way to
-decide what may load. `--copies-in-a-round`, `--most-buttons`, `--load-seconds` and
-`--only` are the settings, and `--only` takes either a button's number or its place in the
-page. Nothing is written to `logs/door.jsonl` by a tasting; `logs/taste.jsonl` gets one
+decide what may load. `--copies-in-a-round`, `--most-buttons`, `--load-seconds`,
+`--settle-seconds` and `--only` are the settings, and `--only` takes either a button's number
+or its place in the page - with ` >> ` in it to cross into an open shadow root. Nothing is written to `logs/door.jsonl` by a tasting; `logs/taste.jsonl` gets one
 line per button.
 
 ## Known limitations
@@ -519,6 +549,20 @@ itself:
   says what a tasting can do, not what the agent's door does; for the agent's browser this
   limit is open exactly as described above.
 
+- **A window that closes itself gets its last POST out, on https.** Measured on an https site
+  of the task: one click on a button that opens a window of the page's own site, which then
+  closes itself, got two POSTs out to that site - a `keepalive` fetch and a `pagehide` beacon -
+  and `logs/door.jsonl` counted only one of them as held. A tab or a browser context that is
+  closed lets its last POST out the same way: by the time the request is made the target is
+  gone, so lock one has nothing attached to pause, and lock two sees a tunnel to a host the
+  task allows and no more. On plain http all of it is held, because there lock two wants a
+  ticket for the method and the address and there is none.
+
+  This is the agent's own door, not the tasting - the tasting closes its copies behind a shut
+  door for exactly this reason, and `tests/test_door_taste.py` measures that nothing gets out
+  when it does. Closing it for the agent's door needs lock two to read inside https, which is
+  the next part, so it is written down here and deliberately not patched around.
+
 - **A service worker makes a line on every later page load.** Once a site has registered
   one, Chrome re-fetches its script by itself whenever a page from that site loads, and
   that request is made outside any target the door is attached to - so `logs/door.jsonl`
@@ -549,6 +593,15 @@ itself:
   counting a visit, mailing someone, charging something - happens every one of those times.
   The tasting is for pages you are willing to load that many times, and that is a property
   of tasting at all, not of this implementation.
+
+- **"Nothing left the page" means nothing left the copy.** A page can tell a copy from a real
+  visit, and it can wait longer than the tasting will. Three buttons that each pay 499 on a
+  real click, each tested as open in `tests/test_door_taste.py`: one that pays only on a
+  *second* visit, which no copy ever is, because every copy is its own browser context with
+  nothing stored from before; one that pays only when a cookie is set, which no copy carries;
+  and one that pays after *26* hours, which the 25-hour clock does not reach. All three come
+  back "Nothing left the page". Nothing in a tasting can rule out a page that is simply
+  waiting for a visitor it recognises.
 
 - **A page behind a login cannot be tasted.** The copies get a fresh browser context each,
   which is what stops them sharing cookies, and it also means none of them is logged in. A
