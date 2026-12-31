@@ -45,6 +45,9 @@ BROWSER_DIRECTORIES = ("~/.cache/ms-playwright", "/opt/pw-browsers")
 # How long Chrome gets to write DevToolsActivePort before we give up on it.
 START_TIMEOUT_SECONDS = 20.0
 
+# How long the temporary profile's removal is retried for.
+PROFILE_REMOVAL_SECONDS = 1.0
+
 
 class BrowserError(Exception):
     """Chrome could not be started, or did not come up far enough to use."""
@@ -214,4 +217,20 @@ class Browser:
         self.process = None
         self.port = None
         self.websocket_url = None
-        shutil.rmtree(self.profile, ignore_errors=True)
+        self._remove_the_profile()
+
+    def _remove_the_profile(self) -> None:
+        """Delete the temporary profile, retrying for a second.
+
+        Measured: one run in four left a folder in /tmp, because a helper of
+        Chrome was still writing into it when the tree was removed. Chrome's own
+        children are killed with it, but not always before this line runs.
+        """
+        deadline = time.monotonic() + PROFILE_REMOVAL_SECONDS
+        while True:
+            shutil.rmtree(self.profile, ignore_errors=True)
+            if not self.profile.exists() or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        if self.profile.exists():
+            log.warning("the profile at %s could not be removed", self.profile)

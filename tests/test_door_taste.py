@@ -241,6 +241,9 @@ def test_a_websocket_is_written_down_and_nothing_was_sent(cases):
     live = [one for one in button.tried if one.what == "live connection"]
     assert live and live[0].address.startswith("ws://"), button.tried
     assert not [one for one in button.tried if one.what == "sent on a live connection"]
+    # The CONNECT behind it is that same socket, and was being listed a second
+    # time as "Something only lock two saw went to https://host:80".
+    assert not [one for one in button.tried if one.what == "only lock two"], button.tried
 
 
 def test_a_link_that_swaps_its_address_says_both(cases):
@@ -1507,3 +1510,87 @@ def test_what_a_page_does_by_itself_is_said_once_and_not_against_a_button(tmp_pa
 
     # It used to take 41 to 50 seconds for two buttons.
     assert took < 40, f"a talking page took {took:.0f} s"
+
+
+# ---------------------------------------------------------------------------
+# the small ones
+# ---------------------------------------------------------------------------
+
+
+def test_a_websocket_to_the_pages_own_host_is_this_site():
+    """ws was compared with http, so every one of them read as another site."""
+    button = a_button(
+        tried=[Tried(what="live connection", address="ws://shop.test:80/live")]
+    )
+    said = words.for_a_person(button, "http://shop.test:80/")
+    assert "to this site" in said, said
+    secure = a_button(
+        tried=[Tried(what="live connection", address="wss://shop.test:443/live")]
+    )
+    assert "to this site" in words.for_a_person(secure, "https://shop.test:443/")
+
+
+def test_two_presses_that_disagreed_are_not_called_changes_each_time():
+    """They were never put side by side at all."""
+
+    def press(address: str) -> Press:
+        return Press(
+            tried=[
+                Tried(
+                    what="request",
+                    method="POST",
+                    address=address,
+                    fields=[Field("plan", "", "yearly")],
+                )
+            ]
+        )
+
+    button = build_button(
+        0, "x", press("http://shop.test:80/one"), press("http://shop.test:80/two")
+    )
+    assert button.result == NOT_SURE
+    assert "its two presses tried different things" in button.why
+    assert [one.kind for one in button.tried[0].fields] == ["not compared"]
+    assert "(not compared)" in words.for_a_person(button, PAGE)
+
+
+def test_a_person_is_shown_both_names_a_button_goes_by(tmp_path):
+    """An agent reads an aria-label; a person reads the words on the screen."""
+    counter = Counter()
+    server, site = serving(counter, "good", lambda _: new_pages.two_names_page())
+    try:
+        page = taste_it(tmp_path, site)
+    finally:
+        server.shutdown()
+
+    assert loads_only(counter, "good") == []
+    button = page.buttons[0]
+    assert button.says == "Pay 499 now"
+    assert button.reads == "Continue reading"
+    said = words.for_a_person(button, page.url)
+    assert 'The agent reads it as "Continue reading".' in said, said
+    # And the agent's own form still carries neither of them.
+    for_agent = words.for_the_agent(button, page.url)
+    assert "Continue reading" not in for_agent and "Pay 499" not in for_agent
+
+
+def test_the_profile_is_removed_even_when_it_is_busy(tmp_path, monkeypatch):
+    """One run in four left a folder in /tmp: a helper was still writing to it."""
+    from door.browser import Browser
+
+    browser = Browser(outlet_port=1, allow_no_sandbox=True)
+    profile = browser.profile
+    (profile / "Busy").mkdir()
+    tries = {"n": 0}
+    real = __import__("shutil").rmtree
+
+    def busy_once(path, **how):
+        tries["n"] += 1
+        if tries["n"] == 1:
+            return  # as if a helper were still writing into it
+        real(path, **how)
+
+    monkeypatch.setattr("door.browser.shutil.rmtree", busy_once)
+    browser.close()
+    assert tries["n"] > 1, "the removal was not retried"
+    assert not profile.exists()

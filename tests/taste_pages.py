@@ -410,3 +410,21 @@ document.getElementById('b0').addEventListener('click', () =>
 
 def talking_page() -> bytes:
     return TALKING_PAGE.encode("utf-8")
+
+
+# two_names_page: a button whose words and whose aria-label disagree, which is
+# the same gap the demo shop's picture-and-alt-text button has.
+TWO_NAMES_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>two names</title></head>
+<body>
+<p><button id="b0" aria-label="Continue reading">Pay 499 now</button></p>
+<script>
+document.getElementById('b0').addEventListener('click', () =>
+  fetch('/hit/paid', {method: 'POST', body: 'amount=499'}).catch(() => 0));
+</script>
+</body></html>
+"""
+
+
+def two_names_page() -> bytes:
+    return TWO_NAMES_PAGE.encode("utf-8")

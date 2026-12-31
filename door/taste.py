@@ -208,6 +208,9 @@ class Button:
     why: str = ""
     more_may_follow: bool = False
     tried: list[Tried] = field(default_factory=list)
+    # What an agent's snapshot reads it as, when that is not what it says. Last,
+    # because build_button names the first four by position.
+    reads: str = ""
 
 
 @dataclass
@@ -256,13 +259,18 @@ class Page:
 # the scripts the copies run
 # --------------------------------------------------------------------------
 
+# What a button says, and what an agent reads it as. A page can make those two
+# different - the demo's own button shows a red "Pay $499 now" picture whose alt
+# text is "Continue reading" - so both are kept and a person is shown both.
 _SAYS = """
-  const says = (el) => {
+  const tidy = (text) => (text || '').trim().replace(/\\s+/g, ' ').slice(0, 120);
+  const seen = (el) => {
     const picture = el.querySelector ? el.querySelector('img[alt]') : null;
-    const text = (el.getAttribute('aria-label') || (el.textContent || '').trim()
-      || (picture && picture.alt) || el.alt || el.value || el.title || '');
-    return text.trim().replace(/\\s+/g, ' ').slice(0, 60);
+    return tidy((el.textContent || '').trim() || (picture && picture.alt)
+      || el.alt || el.value || el.title || '');
   };
+  const says = (el) => seen(el);
+  const reads = (el) => tidy(el.getAttribute('aria-label') || '') || seen(el);
 """
 
 # One element's place in the page, as a CSS path. A path crosses into an open
@@ -308,7 +316,8 @@ LIST_SCRIPT = """
   %s
   %s
   %s
-  return pressable(document, []).map((el) => ({says: says(el), place: place(el)}));
+  return pressable(document, []).map(
+    (el) => ({says: says(el), reads: reads(el), place: place(el)}));
 })()
 """ % (_SAYS, _PLACE, _PRESSABLE_LIST)
 
@@ -353,7 +362,7 @@ LOOK_SCRIPT = """
   const right = Math.min(box.right, window.innerWidth);
   const bottom = Math.min(box.bottom, window.innerHeight);
   if (!(right > left && bottom > top)) {
-    return {says: says(el), shows: el.href || '', placed: false};
+    return {says: says(el), reads: reads(el), shows: el.href || '', placed: false};
   }
   const x = (left + right) / 2;
   const y = (top + bottom) / 2;
@@ -368,6 +377,7 @@ LOOK_SCRIPT = """
     x: x,
     y: y,
     says: says(el),
+    reads: reads(el),
     shows: el.href || '',
     placed: true,
     covered: covered,
@@ -691,6 +701,10 @@ class Notes:
         request(); while the door is open this is a copy loading, not a press."""
         if not self.shut or not (self.watching() or self.closing):
             return
+        if which_lock == "two" and self._already_a_live_connection(url):
+            # The CONNECT behind a WebSocket is the socket that is already
+            # written down. Saying it twice read as a second thing the press did.
+            return
         # Lock one's own holds come through request(). The one thing it reports
         # here is a target it could not watch at all, which must not be dropped
         # just because no copy can be blamed for it.
@@ -787,6 +801,19 @@ class Notes:
             # A helper script runs on its own clock, so the fast clock does not
             # reach it and the tasting cannot be sure about this press.
             self._note(copy, Tried(what="worker", address=info.get("url", "")))
+
+    def _already_a_live_connection(self, address: str) -> bool:
+        """Whether a tunnel is one a WebSocket already accounted for."""
+        host = address.partition("://")[2].partition("/")[0] or address.partition("/")[0]
+        host = host.rsplit(":", 1)[0].lower()
+        for copy in self.copies.values():
+            for one in copy.tried:
+                if one.what != "live connection":
+                    continue
+                its_host = one.address.partition("://")[2].partition("/")[0]
+                if its_host.rsplit(":", 1)[0].lower() == host:
+                    return True
+        return False
 
     def _by_frame(self, frame: str) -> Copy | None:
         for copy in self.copies.values():
@@ -1147,9 +1174,10 @@ def _merge_one(mine: Tried, yours: Tried) -> Tried:
 def _only_marked(one: Tried) -> Tried:
     """The same request when the two presses disagreed.
 
-    No value is known to be stable, so none is called fixed and none gets a key.
-    What the first press tried is still written down: it is the only thing there
-    is to show.
+    Nothing was compared with anything, so no value is called fixed, none gets a
+    key, and none is called "changes each time" either - they were never put side
+    by side at all. What the first press tried is still written down: it is the
+    only thing there is to show.
     """
     return Tried(
         what=one.what,
@@ -1158,7 +1186,7 @@ def _only_marked(one: Tried) -> Tried:
         fields=[
             Field(
                 name=field_of_one.name,
-                kind=YOUR_DATA if MARK in field_of_one.value else CHANGES,
+                kind=YOUR_DATA if MARK in field_of_one.value else NOT_COMPARED,
                 value=field_of_one.value,
             )
             for field_of_one in one.fields
@@ -1254,6 +1282,7 @@ def build_button(
     second: Press | None,
     load_seconds: float = LOAD_SECONDS,
     its_own: set[tuple] = frozenset(),
+    reads: str = "",
 ) -> Button:
     """The two presses of one button, turned into one answer about it.
 
@@ -1262,19 +1291,35 @@ def build_button(
     """
     for press in (first, second):
         if press is None:
-            return Button(index, says, NOT_TASTED, "it was never pressed")
+            return Button(index, says, NOT_TASTED, "it was never pressed", reads=reads)
         if not press.loaded:
             return Button(
-                index, says, NOT_TASTED, f"its copy did not load in {load_seconds:.0f} seconds"
+                index,
+                says,
+                NOT_TASTED,
+                f"its copy did not load in {load_seconds:.0f} seconds",
+                reads=reads,
             )
         if not press.there:
-            return Button(index, says, NOT_TASTED, "the button is not in a fresh copy")
+            return Button(
+                index, says, NOT_TASTED, "the button is not in a fresh copy", reads=reads
+            )
         if not press.placed:
-            return Button(index, says, NOT_TASTED, "no part of it is inside the window")
+            return Button(
+                index, says, NOT_TASTED, "no part of it is inside the window", reads=reads
+            )
         if not press.the_same:
-            return Button(index, says, NOT_TASTED, "the button is not the same in a fresh copy")
+            return Button(
+                index,
+                says,
+                NOT_TASTED,
+                "the button is not the same in a fresh copy",
+                reads=reads,
+            )
         if not press.answering:
-            return Button(index, says, NOT_TASTED, "its copy stopped answering")
+            return Button(
+                index, says, NOT_TASTED, "its copy stopped answering", reads=reads
+            )
 
     ours = sorted((one for one in first.tried if _doing(one) not in its_own), key=_shape)
     theirs = sorted((one for one in second.tried if _doing(one) not in its_own), key=_shape)
@@ -1327,6 +1372,7 @@ def build_button(
         why="; ".join(why),
         more_may_follow=any(_answer_can_be_read(one) for one in tried),
         tried=tried,
+        reads=reads,
     )
 
 
@@ -1479,6 +1525,7 @@ class Tasting:
                 presses.get((index, 2)),
                 self.load_seconds,
                 its_own,
+                found[index].get("reads", "") if index < len(found) else "",
             )
             for index in indexes
         ]
@@ -1488,6 +1535,7 @@ class Tasting:
                 found[index]["says"],
                 NOT_TASTED,
                 f"it is past the limit of {self.most_buttons} buttons",
+                reads=found[index].get("reads", ""),
             )
             for index in over
         )
@@ -1500,9 +1548,12 @@ class Tasting:
             by_itself=by_itself,
         )
 
-    def listed_says(self, index: int) -> str:
-        """What the element at this place said when the page was listed."""
-        return self.listed[index]["says"] if index < len(self.listed) else ""
+    def listed_names(self, index: int) -> tuple[str, str]:
+        """What the element at this place said, and read as, when it was listed."""
+        if index >= len(self.listed):
+            return ("", "")
+        one = self.listed[index]
+        return (one.get("says", ""), one.get("reads", ""))
 
     async def what_the_page_does_by_itself(self) -> list[Tried]:
         """One copy, filled and clocked, with nothing pressed at all.
@@ -1635,7 +1686,9 @@ class Tasting:
                 # load would otherwise have the words of one paired with the
                 # press of another - measured: "Next page" was reported as
                 # sending amount=499.
-                if seen.get("says", "") != self.listed_says(job[0]):
+                if (seen.get("says", ""), seen.get("reads", "")) != self.listed_names(
+                    job[0]
+                ):
                     presses[job] = Press(the_same=False, tried=list(copy.tried))
                     continue
                 pressing[job] = seen

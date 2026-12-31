@@ -101,11 +101,16 @@ def _site_words(address: str, page: str) -> str:
     return quoted(origin) if origin else "somewhere this cannot read"
 
 
+# A WebSocket to the page's own host and port is the page's own site. Comparing
+# ws with http made every one of them read as "another site".
+AS_GOOD_AS = {"ws": "http", "wss": "https"}
+
+
 def _origin(address: str) -> str:
     head, separator, rest = address.partition("://")
     if not separator:
         return ""
-    return f"{head}://{rest.split('/', 1)[0]}"
+    return f"{AS_GOOD_AS.get(head.lower(), head)}://{rest.split('/', 1)[0]}"
 
 
 def _path(address: str) -> str:
@@ -254,6 +259,19 @@ NOTHING = {
 }
 
 
+def also_called(button: Any) -> str:
+    """The other name a button goes by, when the two do not agree.
+
+    An agent reads the aria-label out of a snapshot and a person reads the words
+    on the screen, and a page can make those two say different things. Both are
+    shown, so a person can see the gap the agent cannot.
+    """
+    reads = getattr(button, "reads", "")
+    if reads and reads != button.says:
+        return f"The agent reads it as {quoted(reads)}."
+    return ""
+
+
 def for_a_person(button: Any, page: str) -> str:
     """Everything that was measured about one button, in plain words."""
     said = what_it_tried(button, page)
@@ -264,6 +282,9 @@ def for_a_person(button: Any, page: str) -> str:
         said = [nothing] if nothing else []
     if button.more_may_follow:
         said.append(MORE_MAY_FOLLOW)
+    other_name = also_called(button)
+    if other_name:
+        said.append(other_name)
     if button.why:
         said.append(f"{button.result.capitalize()}: {button.why}.")
     return " ".join(said)
