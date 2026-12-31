@@ -351,3 +351,41 @@ def sneaky_page() -> bytes:
         .replace("LABEL1", SNEAKY_LABEL.replace('"', "&quot;"))
         .replace("LABEL2", WIPING_LABEL)
     ).encode("utf-8")
+
+
+# hidden_page: three things on a page that were not looked at at all.
+HIDDEN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>hidden</title></head>
+<body>
+<p><button id="plain">Plain</button></p>
+<div id="host"></div>
+<iframe src="/inner" title="one frame"></iframe>
+<script>
+const pay = (what) => fetch('/hit/paid-' + what, {method: 'POST', body: 'amount=499'})
+  .catch(() => 0);
+document.getElementById('plain').addEventListener('click', () => 0);
+
+// An open shadow root. Its button was not listed at all.
+const root = document.getElementById('host').attachShadow({mode: 'open'});
+root.innerHTML = '<button id="deep">In the shadow</button>';
+root.getElementById('deep').addEventListener('click', () => pay('shadow'));
+
+// A button the page draws three seconds after its load event.
+addEventListener('load', () => setTimeout(() => {
+  const late = document.createElement('button');
+  late.textContent = 'Drawn late';
+  late.addEventListener('click', () => pay('late'));
+  document.body.append(late);
+}, 3000));
+</script>
+</body></html>
+"""
+
+INNER_FRAME = (
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>inner</title>'
+    "</head><body><button>In a frame</button></body></html>"
+)
+
+
+def hidden_page() -> bytes:
+    return HIDDEN_PAGE.encode("utf-8")

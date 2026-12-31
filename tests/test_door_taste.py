@@ -139,12 +139,18 @@ def addresses(button: Button, what: str = "request") -> list[str]:
     return [one.address for one in button.tried if one.what == what]
 
 
-def loads_only(counter: Counter, tag: str) -> list[tuple[str, str]]:
-    """Everything that reached a server which was not a copy being loaded."""
+def loads_only(counter: Counter, tag: str, *also: str) -> list[tuple[str, str]]:
+    """Everything that reached a server which was not a copy being loaded.
+
+    A copy's load is the page, the favicon Chrome asks for with it, and whatever
+    the page itself pulls in while it loads - a frame, a picture - each of which
+    a test names.
+    """
+    allowed = {"/", "/favicon.ico", *also}
     return [
         (method, path)
         for _, method, path in counter.by_tag(tag)
-        if path.split("?")[0] not in ("/", "/favicon.ico")
+        if path.split("?")[0] not in allowed
     ]
 
 
@@ -1376,3 +1382,69 @@ def test_the_page_address_is_written_down_with_its_values_cut_out(tmp_path):
 
 def test_nothing_from_the_sneaky_page_reached_a_server(sneaky):
     assert loads_only(sneaky["counter"], "good") == []
+
+
+# ---------------------------------------------------------------------------
+# things on the page that were not looked at
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def hidden(tmp_path_factory) -> dict:
+    tmp = tmp_path_factory.mktemp("taste-hidden")
+    counter = Counter()
+    good_server, good = serving(
+        counter,
+        "good",
+        lambda _: new_pages.hidden_page(),
+        {"/inner": new_pages.INNER_FRAME.encode("utf-8")},
+    )
+    try:
+        page = taste_it(tmp, good)
+        by_place = taste_it(
+            tmp, good, only="div#host >> button#deep", log_path=None
+        )
+    finally:
+        good_server.shutdown()
+    return {
+        "page": page,
+        "buttons": by_name(page),
+        "by_place": by_place,
+        "counter": counter,
+    }
+
+
+def test_a_button_inside_an_open_shadow_root_is_listed_and_pressed(hidden):
+    """It was not listed at all, and it pays 499 on a real click."""
+    button = hidden["buttons"]["In the shadow"]
+    assert button.result == TASTED, button.why
+    sent = [one for one in button.tried if one.what == "request"]
+    assert sent and sent[0].address.endswith("/hit/paid-shadow"), button.tried
+
+
+def test_a_button_drawn_after_the_load_event_is_listed_and_pressed(hidden):
+    """Drawn three seconds after load, so the listing used to happen first."""
+    button = hidden["buttons"]["Drawn late"]
+    assert button.result == TASTED, button.why
+    sent = [one for one in button.tried if one.what == "request"]
+    assert sent and sent[0].address.endswith("/hit/paid-late"), button.tried
+
+
+def test_the_frames_that_were_not_looked_into_are_counted(hidden, capsys):
+    """Nothing inside a frame is looked at, so the count is said out loud."""
+    from door.taste import show
+
+    assert hidden["page"].frames_not_looked_into == 1
+    show(hidden["page"])
+    assert "1 frame not looked into" in capsys.readouterr().out
+
+
+def test_one_element_by_a_place_that_crosses_a_shadow_root(hidden):
+    """Part 3 tastes one element, and a selector cannot cross a shadow boundary."""
+    page = hidden["by_place"]
+    assert [button.says for button in page.buttons] == ["In the shadow"]
+    assert page.buttons[0].result == TASTED, page.buttons[0].why
+
+
+def test_nothing_from_the_hidden_page_reached_a_server(hidden):
+    assert loads_only(hidden["counter"], "good", "/inner") == [], "a hidden button paid"

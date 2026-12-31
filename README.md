@@ -569,6 +569,16 @@ itself:
   tasted again one button at a time to find out whose it was; when it does not come again,
   every button of that round carries it and none of them gets a clean answer.
 
+- **What the tasting looks at on a page, and what it does not.** It follows open shadow roots
+  now, and waits for the page to stop drawing before it lists: one copy per page waits at
+  least 3.5 seconds after the load event, and every other copy then waits only until it has
+  as many things to press as the listing found, which costs nothing on a page that draws them
+  all at once. What that still leaves out: a **closed** shadow root, whose contents no script
+  can reach at all; anything inside a **frame**, which is counted and said out loud
+  (`1 frame not looked into`) rather than quietly dropped, because part 3 can ask a person
+  about it; and a button drawn **later than `--settle-seconds`**, which is five seconds by
+  default. A page can always wait longer than the tasting will.
+
 - **An element with no box is not pressed.** An `<area>` of an image map, and anything
   hidden, has no place of its own on the page: `getBoundingClientRect` gives it zeros, and
   pressing the middle of that box means pressing the top-left corner of the page. The

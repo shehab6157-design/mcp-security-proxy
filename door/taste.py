@@ -90,6 +90,18 @@ CLOSING_SECONDS = 0.45
 QUIET_AFTER_CLOSING_SECONDS = 0.3
 MOST_QUIET_WAIT_SECONDS = 5.0
 
+# How long a page has to stop changing before it counts as still, and how long
+# the tasting is willing to wait for that. A button the page drew three seconds
+# after its load event was not listed at all.
+STILL_SECONDS = 0.4
+SETTLE_SECONDS = 5.0
+
+# The one copy that lists the page waits at least this long after its load, so a
+# button drawn a few seconds later is still listed. It is per page, not per copy:
+# every other copy then waits only until it has as many things to press as the
+# listing found, which costs nothing at all on a page that draws them all at once.
+LEAST_SETTLE_SECONDS = 3.5
+
 # How long after the fields are filled the typing is still the typing.
 TYPING_SECONDS = 0.2
 
@@ -211,6 +223,9 @@ class Page:
     seconds: float = 0.0
     copies_in_a_round: int = COPIES_IN_A_ROUND
     over_the_limit: int = 0
+    # Nothing inside a frame is looked at. The count is reported rather than
+    # quietly dropped, so part 3 can ask a person about them.
+    frames_not_looked_into: int = 0
     # The sites the task lock names, so the agent's form can say "a site of the
     # task" without ever repeating a host a page chose.
     task_sites: tuple[str, ...] = ()
@@ -232,10 +247,11 @@ _SAYS = """
   };
 """
 
-LIST_SCRIPT = """
-(() => {
-  %s
-  const place = (el) => {
+# One element's place in the page, as a CSS path. A path crosses into an open
+# shadow root with ' >> ', because a selector cannot: a button inside one is
+# still a button a person can press, and before this it was not listed at all.
+_PLACE = """
+  const path = (el) => {
     const parts = [];
     for (let n = el; n && n.nodeType === 1 && n.tagName !== 'HTML'; n = n.parentElement) {
       const kin = n.parentElement
@@ -245,9 +261,59 @@ LIST_SCRIPT = """
     }
     return parts.join(' > ');
   };
-  return [...document.querySelectorAll(%s)].map((el) => ({says: says(el), place: place(el)}));
+  const place = (el) => {
+    const steps = [];
+    let node = el;
+    while (node) {
+      steps.unshift(path(node));
+      const root = node.getRootNode();
+      node = root && root.host ? root.host : null;
+    }
+    return steps.join(' >> ');
+  };
+"""
+
+# Everything a person can press, in document order, following open shadow roots.
+# A closed one gives null and stays unlooked-at, which is said in the README.
+_PRESSABLE_LIST = """
+  const pressable = (root, into) => {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.matches(%s)) into.push(el);
+      if (el.shadowRoot) pressable(el.shadowRoot, into);
+    }
+    return into;
+  };
+""" % json.dumps(PRESSABLE)
+
+LIST_SCRIPT = """
+(() => {
+  %s
+  %s
+  %s
+  return pressable(document, []).map((el) => ({says: says(el), place: place(el)}));
 })()
-""" % (_SAYS, json.dumps(PRESSABLE))
+""" % (_SAYS, _PLACE, _PRESSABLE_LIST)
+
+# How many frames are on the page. Nothing inside one is looked at, so the count
+# is reported rather than quietly dropped: part 3 can ask a person about them.
+FRAMES_SCRIPT = "document.querySelectorAll('iframe, frame').length"
+
+# How many things a person can press the page has at this moment.
+COUNT_SCRIPT = """
+(() => {
+  %s
+  return pressable(document, []).length;
+})()
+""" % _PRESSABLE_LIST
+
+# Whether the page has stopped changing: how many elements it has, and how many
+# resources it has asked for.
+STILLNESS_SCRIPT = """
+(() => ({
+  elements: document.getElementsByTagName('*').length,
+  requests: performance.getEntriesByType('resource').length,
+}))()
+"""
 
 # Where one element is, what it says, and - for a link - the address it shows
 # before the press. Case 2 of the test page swaps that address on mouse-down,
@@ -255,7 +321,8 @@ LIST_SCRIPT = """
 LOOK_SCRIPT = """
 ((index) => {
   %s
-  const el = [...document.querySelectorAll(%s)][index];
+  %s
+  const el = pressable(document, [])[index];
   if (!el) return null;
   el.scrollIntoView({block: 'center'});
   const box = el.getBoundingClientRect();
@@ -272,8 +339,12 @@ LOOK_SCRIPT = """
   }
   const x = (left + right) / 2;
   const y = (top + bottom) / 2;
-  // Whatever is painted at that spot is what a real press would reach.
-  const onTop = document.elementFromPoint(x, y);
+  // Whatever is painted at that spot is what a real press would reach. The
+  // element's own root is asked, not the document: a document retargets shadow
+  // content to its host, so a button inside an open shadow root looked as if
+  // the host were lying on top of it.
+  const root = el.getRootNode();
+  const onTop = (root.elementFromPoint ? root : document).elementFromPoint(x, y);
   const covered = !(onTop && (onTop === el || el.contains(onTop) || onTop.contains(el)));
   return {
     x: x,
@@ -285,15 +356,22 @@ LOOK_SCRIPT = """
     coveredBy: covered && onTop ? (onTop.tagName || '').toLowerCase() : '',
   };
 })
-""" % (_SAYS, json.dumps(PRESSABLE))
+""" % (_SAYS, _PRESSABLE_LIST)
 
 PLACE_SCRIPT = """
 ((place) => {
-  const wanted = document.querySelector(place);
-  if (!wanted) return -1;
-  return [...document.querySelectorAll(%s)].indexOf(wanted);
+  %s
+  // ' >> ' crosses into an open shadow root, the same way place() wrote it.
+  let root = document;
+  let wanted = null;
+  for (const step of place.split(' >> ')) {
+    wanted = root.querySelector(step);
+    if (!wanted) return -1;
+    root = wanted.shadowRoot || wanted;
+  }
+  return pressable(document, []).indexOf(wanted);
 })
-""" % json.dumps(PRESSABLE)
+""" % _PRESSABLE_LIST
 
 # Marked fake data in every field a person would type into. Checkboxes, radios,
 # dates and colours are left alone: they are not text, and pressing one is a
@@ -799,6 +877,57 @@ class Copy:
             return False
         return True
 
+    async def until_there_are(self, how_many: int, most_seconds: float) -> bool:
+        """Wait until the page has as many things to press as the listing found.
+
+        Cheap when the page drew them all at once, and exactly as long as it
+        takes when it does not - which is what keeps a page that draws a button
+        three seconds late from costing every copy of every page that wait.
+        """
+        deadline = time.monotonic() + most_seconds
+        while time.monotonic() < deadline:
+            try:
+                now = await self.evaluate(COUNT_SCRIPT)
+            except CdpError:
+                self.answering = False
+                return False
+            if isinstance(now, int) and now >= how_many:
+                return True
+            await asyncio.sleep(0.12)
+        return False
+
+    async def until_still(self, most_seconds: float, least_seconds: float = 0.0) -> bool:
+        """Wait until the page stops adding elements and asking for things.
+
+        The load event is not the end of a page: a button drawn three seconds
+        after it was not listed at all, because the listing happened first.
+        Returns whether the page ever did go still - a page that talks to itself
+        never does, and that is what the limit is for.
+        """
+        was: Any = None
+        started = time.monotonic()
+        still_since = started
+        deadline = started + most_seconds
+        while time.monotonic() < deadline:
+            try:
+                now = await self.evaluate(STILLNESS_SCRIPT)
+            except CdpError:
+                self.answering = False
+                return False
+            if not isinstance(now, dict):
+                return False
+            if now != was:
+                was = now
+                still_since = time.monotonic()
+            elif (
+                time.monotonic() - still_since >= STILL_SECONDS
+                and time.monotonic() - started >= least_seconds
+            ):
+                return True
+            await asyncio.sleep(0.12)
+        log.info("the page was still changing after %ss", most_seconds)
+        return False
+
     async def evaluate(self, expression: str) -> Any:
         answer = await self.notes.send(
             "Runtime.evaluate",
@@ -1148,6 +1277,7 @@ class Tasting:
         copies_in_a_round: int = COPIES_IN_A_ROUND,
         most_buttons: int = MOST_BUTTONS,
         load_seconds: float = LOAD_SECONDS,
+        settle_seconds: float = SETTLE_SECONDS,
         log_path: str | Path | None = "logs/taste.jsonl",
         only: int | str | None = None,
     ):
@@ -1161,6 +1291,7 @@ class Tasting:
         self.copies_in_a_round = copies_in_a_round
         self.most_buttons = most_buttons
         self.load_seconds = load_seconds
+        self.settle_seconds = settle_seconds
         self.log_path = log_path
         self.only = only
         self.listed: list[dict] = []
@@ -1201,8 +1332,10 @@ class Tasting:
                 raise TastingError(
                     f"the page did not load in {self.load_seconds:.0f} seconds"
                 )
+            await listing.until_still(self.settle_seconds, LEAST_SETTLE_SECONDS)
             found = await listing.evaluate(LIST_SCRIPT) or []
             self.listed = found
+            frames = await listing.evaluate(FRAMES_SCRIPT) or 0
             chosen = await self._chosen(listing)
         finally:
             # The listing copy is closed under the shut too. It used to be the
@@ -1250,6 +1383,7 @@ class Tasting:
             buttons=buttons,
             copies_in_a_round=self.copies_in_a_round,
             over_the_limit=len(over),
+            frames_not_looked_into=int(frames),
         )
 
     def listed_says(self, index: int) -> str:
@@ -1324,8 +1458,13 @@ class Tasting:
         if not copies:
             return []
 
-        # Let the loads finish before the shut. A load request still in flight
-        # would be refused by the shut door and read as part of the press.
+        # Let each copy finish before the shut. A load request still in flight
+        # would be refused by the shut door and read as part of the press, and a
+        # page that is still drawing has not shown all its buttons yet.
+        for job, copy in copies.items():
+            if presses.get(job) is None:
+                await copy.until_there_are(len(self.listed), self.settle_seconds)
+                await copy.until_still(self.settle_seconds)
         await asyncio.sleep(QUIET_SECONDS)
         self.notes.only_lock_two.clear()
         self._shut()
@@ -1470,10 +1609,16 @@ def show(page: Page) -> None:
         )
 
     how_many = len(page.buttons)
-    print(
-        f"{how_many} button{'' if how_many == 1 else 's'}, {page.not_tasted()} not tasted, "
-        f"{page.copies_in_a_round} copies in a round, {page.seconds:.1f} s"
-    )
+    last = [
+        f"{how_many} button{'' if how_many == 1 else 's'}",
+        f"{page.not_tasted()} not tasted",
+    ]
+    if page.frames_not_looked_into:
+        frames = page.frames_not_looked_into
+        last.append(f"{frames} frame{'' if frames == 1 else 's'} not looked into")
+    last.append(f"{page.copies_in_a_round} copies in a round")
+    last.append(f"{page.seconds:.1f} s")
+    print(", ".join(last))
     for why, how_many in Counter(
         button.why for button in page.buttons if button.result == NOT_TASTED
     ).items():
@@ -1504,6 +1649,12 @@ def main() -> None:
         type=float,
         default=LOAD_SECONDS,
         help="a copy slower than this is not tasted",
+    )
+    parser.add_argument(
+        "--settle-seconds",
+        type=float,
+        default=SETTLE_SECONDS,
+        help="how long to wait for a page to stop drawing before listing or pressing",
     )
     parser.add_argument(
         "--only",
@@ -1537,6 +1688,7 @@ def main() -> None:
                 copies_in_a_round=arguments.copies_in_a_round,
                 most_buttons=arguments.most_buttons,
                 load_seconds=arguments.load_seconds,
+                settle_seconds=arguments.settle_seconds,
                 log_path=arguments.log,
                 only=only,
             )
