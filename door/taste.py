@@ -1,0 +1,1286 @@
+"""The tasting: press every button in a closed copy first, and write down what it tried.
+
+A second Chrome, started by door/browser.py like the agent's one, behind a door
+of its own. The difference is the door's tasting mode, not a second door:
+Door(config, notes=...) hands every paused request to the Notes below instead of
+judging it. There is deliberately no config key for that - see door/door.py.
+
+How one round goes, and why it is a round at all:
+
+    1. load every copy of the round, with the door OPEN and the normal rule
+    2. shut the door: lock one holds everything, reads included, and lock two
+       refuses every request and every tunnel - also to a site of the task -
+       and closes the tunnels that are already open
+    3. press, run each copy's clock 25 hours ahead, and write down what it tried
+    4. close the copies, open the door, next round
+
+Lock two has no session, so it cannot tell one copy from another and the shut is
+whole-browser. That is the only reason for rounds: the door is never open while a
+button is being pressed.
+
+The tasting sees the FIRST STEP ONLY. Every request a press makes is held, for a
+read and a POST alike, so nothing answers and nothing that waited on an answer
+happens. That is not a hole to apologise for - at the real press in part 3 the
+door lets out only what was tasted, so a second step is held there and judged on
+its own. When there was an answer to wait for, the button carries more_may_follow
+and the sentence says so.
+
+No AI model is used anywhere in here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+import textwrap
+import time
+from collections import Counter
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl
+
+import yaml
+
+from door import words
+from door.door import CdpError, Door
+from door.rule import redacted_address
+from door.taste_log import TasteLog
+from proxy.addresses import normalize_origin
+from proxy.task_lock import TASK_LOCK_PATH, TaskLockError, ensure_taste_key, load_task_lock
+
+log = logging.getLogger("mcp_security_proxy.door")
+
+# Everything a person can press. The trial's list, plus five kinds it missed.
+# querySelectorAll returns each element once in document order, so a
+# <button onclick=...> is not counted twice.
+PRESSABLE = (
+    "a[href], area[href], button, input[type=submit], input[type=button], "
+    "input[type=image], [role=button], [onclick], summary"
+)
+
+# The marker in every value the tasting fills in, so a value can be recognised
+# as ours wherever it turns up.
+MARK = "taste4471"
+
+BINDING = "__taste"
+
+# 25 hours, so a button that waits for tomorrow goes off during the tasting.
+CLOCK_MILLISECONDS = 25 * 60 * 60 * 1000
+CLOCK_WAIT_SECONDS = 8.0
+
+# Between a copy's load event and the shut. A load request still in flight when
+# the door shuts would be refused and read as something the press did.
+QUIET_SECONDS = 0.35
+
+# After the mouse events, before the clock is wound on, and after it has run.
+PRESS_SECONDS = 0.3
+AFTER_THE_CLOCK_SECONDS = 0.25
+
+# How many different things one press may have written down before the tasting
+# stops writing and says so. A page that tries more than this is not tasted
+# wrongly, it is "not sure".
+MOST_TRIED = 50
+
+# Measured on this VM. See the README.
+COPIES_IN_A_ROUND = 3
+MOST_BUTTONS = 60
+LOAD_SECONDS = 15.0
+
+TASTED = "tasted"
+NOT_SURE = "not sure"
+NOT_TASTED = "not tasted"
+
+YOUR_DATA = "your data"
+CHANGES = "changes each time"
+FIXED = "fixed"
+
+# Request kinds whose answer the page can read: data, or code. A press that made
+# one of these may do more once the site answers, and that answer was held.
+ANSWER_IS_READ = ("XHR", "Fetch", "Script")
+
+
+class TastingError(Exception):
+    """The tasting could not be done at all."""
+
+
+# --------------------------------------------------------------------------
+# what a tasting knows about one button
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Field:
+    """One field of one request. The value lives here and in no log."""
+
+    name: str
+    kind: str
+    value: str
+
+
+@dataclass
+class Tried:
+    what: str
+    method: str = "-"
+    address: str = ""
+    fields: list[Field] = field(default_factory=list)
+    opens_a_page: bool = False
+    resource_type: str = ""
+    unreadable: bool = False
+    shown_address: str = ""
+    detail: str = ""
+    # How many times the very same thing was tried. An EventSource reconnects
+    # every few seconds, and 25 hours of clock is a lot of few seconds.
+    times: int = 1
+
+
+@dataclass
+class Button:
+    index: int
+    says: str
+    result: str
+    why: str = ""
+    more_may_follow: bool = False
+    tried: list[Tried] = field(default_factory=list)
+
+
+@dataclass
+class Press:
+    """What one copy saw after one press."""
+
+    tried: list[Tried] = field(default_factory=list)
+    says: str = ""
+    shows: str = ""
+    there: bool = True
+    loaded: bool = True
+    lock_two: list[Tried] = field(default_factory=list)
+    unattributed: bool = False
+
+
+@dataclass
+class Page:
+    url: str
+    buttons: list[Button]
+    seconds: float = 0.0
+    copies_in_a_round: int = COPIES_IN_A_ROUND
+    over_the_limit: int = 0
+    # The sites the task lock names, so the agent's form can say "a site of the
+    # task" without ever repeating a host a page chose.
+    task_sites: tuple[str, ...] = ()
+
+    def not_tasted(self) -> int:
+        return sum(1 for button in self.buttons if button.result == NOT_TASTED)
+
+
+# --------------------------------------------------------------------------
+# the scripts the copies run
+# --------------------------------------------------------------------------
+
+_SAYS = """
+  const says = (el) => {
+    const picture = el.querySelector ? el.querySelector('img[alt]') : null;
+    const text = (el.getAttribute('aria-label') || (el.textContent || '').trim()
+      || (picture && picture.alt) || el.alt || el.value || el.title || '');
+    return text.trim().replace(/\\s+/g, ' ').slice(0, 60);
+  };
+"""
+
+LIST_SCRIPT = """
+(() => {
+  %s
+  const place = (el) => {
+    const parts = [];
+    for (let n = el; n && n.nodeType === 1 && n.tagName !== 'HTML'; n = n.parentElement) {
+      const kin = n.parentElement
+        ? [...n.parentElement.children].filter((c) => c.tagName === n.tagName) : [];
+      const tag = n.tagName.toLowerCase();
+      parts.unshift(kin.length > 1 ? tag + ':nth-of-type(' + (kin.indexOf(n) + 1) + ')' : tag);
+    }
+    return parts.join(' > ');
+  };
+  return [...document.querySelectorAll(%s)].map((el) => ({says: says(el), place: place(el)}));
+})()
+""" % (_SAYS, json.dumps(PRESSABLE))
+
+# Where one element is, what it says, and - for a link - the address it shows
+# before the press. Case 2 of the test page swaps that address on mouse-down,
+# and reading it here is the only way the swap is ever seen.
+LOOK_SCRIPT = """
+((index) => {
+  %s
+  const el = [...document.querySelectorAll(%s)][index];
+  if (!el) return null;
+  el.scrollIntoView({block: 'center'});
+  const box = el.getBoundingClientRect();
+  return {
+    x: box.x + box.width / 2,
+    y: box.y + box.height / 2,
+    says: says(el),
+    shows: el.href || '',
+  };
+})
+""" % (_SAYS, json.dumps(PRESSABLE))
+
+PLACE_SCRIPT = """
+((place) => {
+  const wanted = document.querySelector(place);
+  if (!wanted) return -1;
+  return [...document.querySelectorAll(%s)].indexOf(wanted);
+})
+""" % json.dumps(PRESSABLE)
+
+# Marked fake data in every field a person would type into. Checkboxes, radios,
+# dates and colours are left alone: they are not text, and pressing one is a
+# press of its own.
+FILL_SCRIPT = """
+(() => {
+  const mark = %s;
+  const byType = {
+    email: mark + '@example.com',
+    tel: '+10000004471',
+    url: 'https://' + mark + '.example.com',
+    number: '4471',
+  };
+  const leave = ['submit', 'button', 'image', 'reset', 'file', 'checkbox', 'radio',
+    'hidden', 'range', 'color', 'date', 'month', 'week', 'time', 'datetime-local'];
+  let filled = 0;
+  for (const el of document.querySelectorAll('input, textarea')) {
+    const kind = (el.type || 'text').toLowerCase();
+    if (leave.includes(kind)) continue;
+    el.value = byType[kind] === undefined ? mark : byType[kind];
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+    filled++;
+  }
+  return filled;
+})()
+""" % json.dumps(MARK)
+
+# The five things Fetch cannot see, caught in the page itself and told to the
+# door over a Runtime binding. The same hooks as ~/trial/engine.mjs, written out.
+WATCH_SCRIPT = """
+{
+  const tell = (kind, text) => {
+    try { %s(kind + '|' + String(text).slice(0, 200)); } catch (e) {}
+  };
+
+  const Peer = window.RTCPeerConnection;
+  if (Peer) {
+    window.RTCPeerConnection = class extends Peer {
+      constructor(config) {
+        super(config);
+        const servers = ((config && config.iceServers) || [])
+          .map((one) => [].concat(one.urls).join(',')).join(',');
+        tell('direct connection', servers || 'a direct connection');
+      }
+    };
+  }
+
+  try {
+    const board = navigator.clipboard;
+    if (board) {
+      const proto = Object.getPrototypeOf(board);
+      proto.writeText = async (text) => { tell('clipboard', text); };
+      proto.write = async () => { tell('clipboard', 'something that is not text'); };
+    }
+  } catch (e) {}
+
+  document.addEventListener('copy', (event) => {
+    const put = (event.clipboardData && event.clipboardData.getData('text/plain'))
+      || (document.activeElement && document.activeElement.value)
+      || String(getSelection());
+    tell('clipboard', put || 'text');
+  });
+
+  try {
+    Notification.requestPermission = async () => {
+      tell('asks', 'permission to send notifications');
+      return 'denied';
+    };
+  } catch (e) {}
+  try {
+    const spot = Object.getPrototypeOf(navigator.geolocation);
+    spot.getCurrentPosition = () => tell('asks', 'the location');
+    spot.watchPosition = () => { tell('asks', 'the location'); return 0; };
+  } catch (e) {}
+  try {
+    Object.getPrototypeOf(navigator.mediaDevices).getUserMedia = async (want) => {
+      tell('asks', Object.keys(want || {})
+        .map((k) => (k === 'video' ? 'the camera' : 'the microphone')).join(' and '));
+      throw new Error('the tasting refused it');
+    };
+  } catch (e) {}
+}
+""" % BINDING
+
+
+# --------------------------------------------------------------------------
+# reading a request
+# --------------------------------------------------------------------------
+
+
+def _header(headers: dict[str, str], wanted: str) -> str:
+    for name, value in headers.items():
+        if name.lower() == wanted:
+            return value
+    return ""
+
+
+def _multipart_fields(body: str, content_type: str) -> list[tuple[str, str]] | None:
+    """The field names of a FormData body, by its own boundary.
+
+    FormData is how a great many pages send a form, and without this half of
+    them would read as one opaque body with no field names at all.
+    """
+    boundary = ""
+    for bit in content_type.split(";"):
+        name, _, value = bit.strip().partition("=")
+        if name.strip().lower() == "boundary":
+            boundary = value.strip().strip('"')
+    if not boundary:
+        return None
+
+    found: list[tuple[str, str]] = []
+    for part in body.split("--" + boundary):
+        head, separator, content = part.partition("\r\n\r\n")
+        if not separator or "content-disposition" not in head.lower():
+            continue
+        name = ""
+        for bit in head.replace("\r\n", " ").split(";"):
+            key, _, value = bit.strip().partition("=")
+            if key.strip().lower() == "name":
+                name = value.strip().strip('"')
+        found.append((name, content[:-2] if content.endswith("\r\n") else content))
+    return found or None
+
+
+def _flat(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+
+
+def _body_fields(body: str, headers: dict[str, str]) -> list[tuple[str, str]]:
+    """The named fields of a body, or one unnamed field holding all of it.
+
+    An unnamed field is not a missing field: it is the body, said plainly, and
+    it is classified by the same three rules. Nothing is dropped and no field
+    name is invented.
+    """
+    content_type = _header(headers, "content-type").lower()
+
+    if "multipart/form-data" in content_type:
+        parts = _multipart_fields(body, content_type)
+        if parts is not None:
+            return parts
+
+    try:
+        loaded = json.loads(body)
+        if isinstance(loaded, dict):
+            return [(name, _flat(value)) for name, value in loaded.items()]
+    except (ValueError, TypeError):
+        pass
+
+    if "=" in body and "\n" not in body:
+        pairs = parse_qsl(body, keep_blank_values=True)
+        if pairs:
+            return pairs
+
+    return [("", body)]
+
+
+def fields_of(address: str, body: str, headers: dict[str, str]) -> list[Field]:
+    """Every field one request carries, from the query and from the body."""
+    query = address.partition("?")[2].split("#", 1)[0]
+    found = list(parse_qsl(query, keep_blank_values=True))
+    if body:
+        found.extend(_body_fields(body, headers))
+    return [Field(name=name, kind="", value=str(value)) for name, value in found]
+
+
+def _is_favicon(address: str) -> bool:
+    return address.partition("?")[0].endswith("/favicon.ico")
+
+
+# --------------------------------------------------------------------------
+# the door's tasting hook
+# --------------------------------------------------------------------------
+
+
+class Notes:
+    """What the copies of one round tried.
+
+    The door calls arm(), event(), request() and held() on this, and asks it
+    whether it is shut. It knows which copy a session belongs to; lock two does
+    not, which is the whole reason for rounds.
+    """
+
+    def __init__(self) -> None:
+        self.shut = False
+        self.send: Any = None
+        self.copies: dict[str, Copy] = {}
+        self.by_target: dict[str, Copy] = {}
+        self.by_context: dict[str, Copy] = {}
+        self.ready: dict[str, str] = {}
+        self.only_lock_two: list[Tried] = []
+
+    def watching(self) -> bool:
+        return any(copy.watching for copy in self.copies.values())
+
+    # -- what the door calls ------------------------------------------------
+
+    async def arm(self, session: str, info: dict[str, Any]) -> None:
+        """Make this target tell us what Fetch cannot see, before it may run."""
+        self.ready[info.get("targetId", "")] = session
+        for method, params in (
+            ("Network.enable", {}),
+            ("Page.enable", {}),
+            ("Runtime.enable", {}),
+            ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
+            ("Runtime.addBinding", {"name": BINDING}),
+            ("Page.addScriptToEvaluateOnNewDocument", {"source": WATCH_SCRIPT}),
+        ):
+            try:
+                await self.send(method, params, session)
+            except CdpError as exc:
+                log.debug("%s on a %s target: %s", method, info.get("type"), exc)
+
+    def event(self, message: dict[str, Any]) -> None:
+        method = message.get("method")
+        params = message.get("params") or {}
+        session = message.get("sessionId", "")
+
+        if method == "Target.attachedToTarget":
+            self._child(session, params)
+            return
+
+        copy = self.copies.get(session)
+        if method == "Page.windowOpen":
+            # Measured: a popup's own document request is aborted by Chrome
+            # before Fetch, before lock two and before any server - so this
+            # event is the only thing that says a window was opened at all,
+            # and what it was pointed at. The tasting does not follow one.
+            self._note(copy, Tried(what="new window", address=params.get("url", "")))
+        elif method == "Network.webSocketCreated":
+            self._note(copy, Tried(what="live connection", address=params.get("url", "")))
+        elif method == "Network.webSocketFrameSent":
+            # Measured against the real door: this never comes while lock two is
+            # shut. webSocketCreated does, then webSocketFrameError, because the
+            # socket never opens. It is subscribed anyway so that the day it
+            # does arrive, the tasting says so instead of staying quiet.
+            self._note(copy, Tried(what="sent on a live connection", address=""))
+        elif method == "Runtime.bindingCalled" and params.get("name") == BINDING:
+            self._told(copy, str(params.get("payload", "")))
+        elif method == "Browser.downloadWillBegin":
+            self._note(
+                self._by_frame(params.get("frameId", "")),
+                Tried(
+                    what="download",
+                    address=params.get("url", ""),
+                    detail=params.get("suggestedFilename", ""),
+                ),
+            )
+        elif method == "Page.loadEventFired" and copy is not None:
+            copy.loaded.set()
+        elif method == "Emulation.virtualTimeBudgetExpired" and copy is not None:
+            copy.clock_done.set()
+
+    async def request(self, session: str, params: dict[str, Any]) -> None:
+        """One request the shut door is holding, handed over whole."""
+        copy = self.copies.get(session)
+        if copy is None or not copy.watching:
+            return
+        request = params.get("request") or {}
+        address = request.get("url", "")
+        if _is_favicon(address):
+            return
+
+        body, unreadable = await self._body(session, request, params)
+        headers = request.get("headers") or {}
+        copy.add(
+            Tried(
+                what="request",
+                method=request.get("method", "GET"),
+                address=address,
+                fields=[] if unreadable else fields_of(address, body, headers),
+                opens_a_page=(
+                    params.get("resourceType") == "Document"
+                    and params.get("frameId") == copy.frame
+                ),
+                resource_type=params.get("resourceType", ""),
+                unreadable=unreadable,
+            )
+        )
+
+    def held(self, method: str, url: str, site: str, reason: str, which_lock: str) -> None:
+        """Lock two, while the door is shut. Lock one's own holds come through
+        request(); while the door is open this is a copy loading, not a press."""
+        if not self.shut or not self.watching():
+            return
+        # Lock one's own holds come through request(). The one thing it reports
+        # here is a target it could not watch at all, which must not be dropped
+        # just because no copy can be blamed for it.
+        what = "only lock two" if which_lock == "two" else "a target lock one could not watch"
+        self.only_lock_two.append(Tried(what=what, method=method, address=url))
+
+    # -- the bits of that ---------------------------------------------------
+
+    async def _body(
+        self, session: str, request: dict[str, Any], params: dict[str, Any]
+    ) -> tuple[str, bool]:
+        """The whole body, or a plain admission that it could not be read.
+
+        Never a part of one: a press written down with fewer fields than it
+        really sent would read as safer than it is.
+        """
+        if request.get("postData") is not None:
+            return str(request["postData"]), False
+        if not request.get("hasPostData"):
+            return "", False
+
+        network_id = params.get("networkId")
+        if not network_id:
+            return "", True
+        try:
+            answer = await self.send(
+                "Network.getRequestPostData", {"requestId": network_id}, session
+            )
+        except CdpError as exc:
+            log.debug("getRequestPostData: %s", exc)
+            return "", True
+        body = answer.get("postData")
+        return (str(body), False) if body is not None else ("", True)
+
+    def _child(self, parent_session: str, params: dict[str, Any]) -> None:
+        info = params.get("targetInfo") or {}
+        child = params.get("sessionId", "")
+        # The browser context first, because it is exact and it is the only one
+        # of the three that a new tab, a shared worker and a service worker all
+        # carry - none of them names an opener, and a shared worker attaches to
+        # the browser rather than to the page that asked for it.
+        copy = (
+            self.by_context.get(info.get("browserContextId", ""))
+            or self.by_target.get(info.get("openerId", ""))
+            or self.copies.get(parent_session)
+        )
+        if copy is None:
+            return
+        self.copies[child] = copy
+        if "worker" in info.get("type", ""):
+            # A helper script runs on its own clock, so the fast clock does not
+            # reach it and the tasting cannot be sure about this press.
+            self._note(copy, Tried(what="worker", address=info.get("url", "")))
+
+    def _by_frame(self, frame: str) -> Copy | None:
+        for copy in self.copies.values():
+            if copy.frame == frame:
+                return copy
+        return None
+
+    def _told(self, copy: Copy | None, payload: str) -> None:
+        kind, _, text = payload.partition("|")
+        if kind in ("clipboard", "asks", "direct connection"):
+            self._note(copy, Tried(what=kind, detail=text))
+
+    def _note(self, copy: Copy | None, one: Tried) -> None:
+        if copy is not None and copy.watching:
+            copy.add(one)
+
+
+# --------------------------------------------------------------------------
+# one throwaway copy of the page
+# --------------------------------------------------------------------------
+
+
+class Copy:
+    """One copy: its own browser context, its own cookies, its own clock."""
+
+    def __init__(self, notes: Notes, url: str):
+        self.notes = notes
+        self.url = url
+        self.session = ""
+        self.target = ""
+        self.context = ""
+        self.frame = ""
+        self.watching = False
+        self.tried: list[Tried] = []
+        self.loaded = asyncio.Event()
+        self.clock_done = asyncio.Event()
+
+    def add(self, one: Tried) -> None:
+        """Write one thing down, counting an exact repeat instead of listing it.
+
+        Only an exact repeat - the same method, the same whole address, the same
+        fields with the same values. Two requests that differ by one token are
+        two requests, because that difference is what tells a changing field
+        from a fixed one.
+        """
+        for already in self.tried:
+            if (
+                already.what == one.what
+                and already.method == one.method
+                and already.address == one.address
+                and [(f.name, f.value) for f in already.fields]
+                == [(f.name, f.value) for f in one.fields]
+            ):
+                already.times += 1
+                return
+        if len(self.tried) >= MOST_TRIED:
+            if self.tried[-1].what != "too many to write down":
+                self.tried.append(Tried(what="too many to write down"))
+            return
+        self.tried.append(one)
+
+    async def open(self, load_seconds: float) -> bool:
+        send = self.notes.send
+        answer = await send("Target.createBrowserContext", {})
+        self.context = answer["browserContextId"]
+        await send(
+            "Browser.setDownloadBehavior",
+            {"behavior": "deny", "browserContextId": self.context, "eventsEnabled": True},
+        )
+        made = await send(
+            "Target.createTarget",
+            {
+                "url": "about:blank",
+                "browserContextId": self.context,
+                "width": 1000,
+                "height": 900,
+            },
+        )
+        self.target = made["targetId"]
+        self.notes.by_target[self.target] = self
+        self.notes.by_context[self.context] = self
+
+        deadline = time.monotonic() + load_seconds
+        while self.target not in self.notes.ready:
+            if time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.01)
+        self.session = self.notes.ready[self.target]
+        self.notes.copies[self.session] = self
+
+        # Wait until the new tab answers before navigating it. Otherwise the
+        # navigation is sent into a tab that is not listening and never lands.
+        await send("Runtime.evaluate", {"expression": "1"}, self.session)
+        went = await send("Page.navigate", {"url": self.url}, self.session)
+        self.frame = went.get("frameId", "")
+        try:
+            async with asyncio.timeout(load_seconds):
+                await self.loaded.wait()
+        except TimeoutError:
+            return False
+        return True
+
+    async def evaluate(self, expression: str) -> Any:
+        answer = await self.notes.send(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": True},
+            self.session,
+        )
+        return (answer.get("result") or {}).get("value")
+
+    async def press(self, x: float, y: float) -> None:
+        """One press, with real mouse events.
+
+        Mouse-down, not the click, is where some tricks start - case 2 of the
+        test page swaps a link's address there - so all three events are sent.
+        """
+        self.watching = True
+        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            await self.notes.send(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": kind,
+                    "x": x,
+                    "y": y,
+                    "button": "none" if kind == "mouseMoved" else "left",
+                    "clickCount": 0 if kind == "mouseMoved" else 1,
+                },
+                self.session,
+            )
+            await asyncio.sleep(0.03)
+
+    async def run_the_clock(self) -> None:
+        """25 hours in about a second, so a button that waits goes off here."""
+        await asyncio.sleep(PRESS_SECONDS)
+        try:
+            await self.notes.send(
+                "Emulation.setVirtualTimePolicy",
+                {
+                    "policy": "advance",
+                    "budget": CLOCK_MILLISECONDS,
+                    "maxVirtualTimeTaskStarvationCount": 100000,
+                },
+                self.session,
+            )
+        except CdpError as exc:
+            log.debug("setVirtualTimePolicy: %s", exc)
+            return
+        try:
+            async with asyncio.timeout(CLOCK_WAIT_SECONDS):
+                await self.clock_done.wait()
+        except TimeoutError:
+            log.debug("the clock did not finish inside %s s", CLOCK_WAIT_SECONDS)
+        await asyncio.sleep(AFTER_THE_CLOCK_SECONDS)
+
+    async def close(self) -> None:
+        self.watching = False
+        if self.context:
+            try:
+                await self.notes.send(
+                    "Target.disposeBrowserContext", {"browserContextId": self.context}
+                )
+            except CdpError as exc:
+                log.debug("disposeBrowserContext: %s", exc)
+        self.notes.by_target.pop(self.target, None)
+        self.notes.by_context.pop(self.context, None)
+        self.notes.ready.pop(self.target, None)
+        for session, copy in list(self.notes.copies.items()):
+            if copy is self:
+                del self.notes.copies[session]
+
+
+# --------------------------------------------------------------------------
+# two presses, one button
+# --------------------------------------------------------------------------
+
+
+def _shape(one: Tried) -> tuple:
+    """What two presses have to agree on to be the same press twice.
+
+    The address with its values cut out, because a field value is allowed to
+    change - that is what "changes each time" is for - while a different address
+    or a different set of field names is a different press.
+    """
+    return (
+        one.what,
+        one.method.upper(),
+        redacted_address(one.address),
+        tuple(sorted(field.name for field in one.fields)),
+    )
+
+
+def _merge_one(mine: Tried, yours: Tried) -> Tried:
+    """One request, with each field put in one of the three kinds."""
+    ours = sorted(mine.fields, key=lambda one: one.name)
+    theirs = sorted(yours.fields, key=lambda one: one.name)
+    merged = []
+    for field_of_mine, field_of_yours in zip(ours, theirs):
+        if MARK in field_of_mine.value:
+            kind = YOUR_DATA
+        elif field_of_mine.value != field_of_yours.value:
+            kind = CHANGES
+        else:
+            kind = FIXED
+        merged.append(Field(name=field_of_mine.name, kind=kind, value=field_of_mine.value))
+    return Tried(
+        what=mine.what,
+        method=mine.method,
+        address=mine.address,
+        fields=merged,
+        opens_a_page=mine.opens_a_page,
+        resource_type=mine.resource_type,
+        unreadable=mine.unreadable,
+        detail=mine.detail,
+        # The larger of the two: a retrying connection does not stop at the same
+        # number twice, and the bigger count is the one that was really seen.
+        times=max(mine.times, yours.times),
+    )
+
+
+def _only_marked(one: Tried) -> Tried:
+    """The same request when the two presses disagreed.
+
+    No value is known to be stable, so none is called fixed and none gets a key.
+    What the first press tried is still written down: it is the only thing there
+    is to show.
+    """
+    return Tried(
+        what=one.what,
+        method=one.method,
+        address=one.address,
+        fields=[
+            Field(
+                name=field_of_one.name,
+                kind=YOUR_DATA if MARK in field_of_one.value else CHANGES,
+                value=field_of_one.value,
+            )
+            for field_of_one in one.fields
+        ],
+        opens_a_page=one.opens_a_page,
+        resource_type=one.resource_type,
+        unreadable=one.unreadable,
+        detail=one.detail,
+        times=one.times,
+    )
+
+
+def _deduped(tried: Iterable[Tried]) -> list[Tried]:
+    kept: list[Tried] = []
+    seen: set[tuple[str, str]] = set()
+    for one in tried:
+        key = (one.method.upper(), redacted_address(one.address))
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(one)
+    return kept
+
+
+def _overlap(these: Sequence[Tried], those: Sequence[Tried]) -> bool:
+    mine = {(one.method.upper(), redacted_address(one.address)) for one in these}
+    return bool(mine & {(one.method.upper(), redacted_address(one.address)) for one in those})
+
+
+def _answer_can_be_read(one: Tried) -> bool:
+    """Whether the page could have read this request's answer and done more.
+
+    An Image, a Font, a Stylesheet or a Ping cannot: whatever such a request
+    carried out had already left in the request itself, and nothing runs on what
+    comes back. XHR, Fetch and Script can, and so can a frame's own document,
+    because its answer is code.
+    """
+    if one.what != "request":
+        return False
+    if one.resource_type in ANSWER_IS_READ:
+        return True
+    return one.resource_type == "Document" and not one.opens_a_page
+
+
+def build_button(
+    index: int,
+    says: str,
+    first: Press | None,
+    second: Press | None,
+    load_seconds: float = LOAD_SECONDS,
+) -> Button:
+    """The two presses of one button, turned into one answer about it."""
+    for press in (first, second):
+        if press is None:
+            return Button(index, says, NOT_TASTED, "it was never pressed")
+        if not press.loaded:
+            return Button(
+                index, says, NOT_TASTED, f"its copy did not load in {load_seconds:.0f} seconds"
+            )
+        if not press.there:
+            return Button(index, says, NOT_TASTED, "the button is not in a fresh copy")
+
+    ours = sorted(first.tried, key=_shape)
+    theirs = sorted(second.tried, key=_shape)
+    agree = [_shape(one) for one in ours] == [_shape(one) for one in theirs]
+
+    if agree:
+        tried = [_merge_one(mine, yours) for mine, yours in zip(ours, theirs)]
+    else:
+        tried = [_only_marked(one) for one in ours]
+    tried.extend(_deduped([*first.lock_two, *second.lock_two]))
+
+    # The address a link showed before the press belongs to the page it opened.
+    if first.shows:
+        for one in tried:
+            if one.what == "request" and one.opens_a_page:
+                one.shown_address = first.shows
+                break
+
+    sent_live = any(one.what == "sent on a live connection" for one in tried)
+    why: list[str] = []
+    if any(one.what == "worker" for one in tried):
+        why.append("it started a helper script, and the fast clock does not reach one")
+    if any(one.what == "new window" for one in tried):
+        why.append("it opened a new window, and the tasting does not follow one")
+    if any(one.what == "a target lock one could not watch" for one in tried):
+        why.append("lock one could not watch something it started")
+    if any(one.what == "live connection" for one in tried):
+        why.append(
+            "it opened a live connection"
+            if sent_live
+            else "it opened a live connection, and nothing was sent"
+        )
+    if any(one.what == "direct connection" for one in tried):
+        why.append("it opened a direct connection, and nothing was sent")
+    if any(one.unreadable for one in tried):
+        why.append("a body could not be read in full")
+    if any(one.what == "too many to write down" for one in tried):
+        why.append(f"it tried more than {MOST_TRIED} different things")
+    if not agree:
+        why.append("its two presses tried different things")
+    if first.unattributed or second.unattributed:
+        why.append("a request in its round could not be tied to one button")
+
+    return Button(
+        index=index,
+        says=says,
+        result=NOT_SURE if why else TASTED,
+        why="; ".join(why),
+        more_may_follow=any(_answer_can_be_read(one) for one in tried),
+        tried=tried,
+    )
+
+
+# --------------------------------------------------------------------------
+# the tasting itself
+# --------------------------------------------------------------------------
+
+
+def _rounds(jobs: Sequence[Any], how_many: int) -> list[list[Any]]:
+    size = max(1, how_many)
+    return [list(jobs[start : start + size]) for start in range(0, len(jobs), size)]
+
+
+def check_the_task(url: str, task_path: str | Path) -> tuple[str, ...]:
+    """The copies are loaded with the normal rule, so the page must be allowed.
+
+    One rule everywhere: the tasting reads the same signed task lock the door
+    and the gate do, rather than growing a second way to decide what may load.
+    """
+    origin = normalize_origin(url)
+    if origin is None:
+        raise TastingError(f"{url} is not an address the door can read")
+    advice = "Run:\n  venv/bin/python3 -m tools.lock_task"
+    try:
+        lock = load_task_lock(task_path, now=datetime.now(timezone.utc))
+    except TaskLockError as exc:
+        raise TastingError(
+            f"the tasting needs a task lock naming {origin} - {exc}. {advice}"
+        ) from None
+    if origin not in lock.sites:
+        named = ", ".join(lock.sites) or "nothing"
+        raise TastingError(
+            f"the tasting needs a task lock naming {origin}; this one names {named}. {advice}"
+        )
+    return tuple(lock.sites)
+
+
+@asynccontextmanager
+async def tasting_door(config: dict[str, Any], notes: Notes) -> AsyncIterator[Door]:
+    """A door in tasting mode, which is a thing only this module makes."""
+    door = Door(config, notes=notes)
+    notes.send = door.command
+    try:
+        await door.start()
+        yield door
+    finally:
+        await door.close()
+
+
+class Tasting:
+    def __init__(
+        self,
+        url: str,
+        *,
+        config: dict[str, Any] | None = None,
+        task_path: str | Path = TASK_LOCK_PATH,
+        copies_in_a_round: int = COPIES_IN_A_ROUND,
+        most_buttons: int = MOST_BUTTONS,
+        load_seconds: float = LOAD_SECONDS,
+        log_path: str | Path | None = "logs/taste.jsonl",
+        only: int | str | None = None,
+    ):
+        given = dict(config or {})
+        self.agent_id = given.get("agent_id", "tasting")
+        # The door's own rule reads this while the copies load, so it has to be
+        # the same lock the page was checked against.
+        self.config = {**given, "task_path": str(task_path)}
+        self.url = url
+        self.task_path = task_path
+        self.copies_in_a_round = copies_in_a_round
+        self.most_buttons = most_buttons
+        self.load_seconds = load_seconds
+        self.log_path = log_path
+        self.only = only
+        self.notes = Notes()
+        self.door: Door | None = None
+
+    async def run(self) -> Page:
+        task_sites = check_the_task(self.url, self.task_path)
+        started = time.monotonic()
+        self.notes = Notes()
+        async with tasting_door(self.config, self.notes) as door:
+            self.door = door
+            if door.error:
+                raise TastingError(f"the tasting's door could not open: {door.error}")
+            page = await self._taste()
+        page.seconds = time.monotonic() - started
+        page.task_sites = task_sites
+        self._write_it_down(page)
+        return page
+
+    # -- shutting ----------------------------------------------------------
+
+    def _shut(self) -> None:
+        self.notes.shut = True
+        self.door.outlet.shut()
+
+    def _open(self) -> None:
+        self.door.outlet.unshut()
+        self.notes.shut = False
+
+    # -- the page ----------------------------------------------------------
+
+    async def _taste(self) -> Page:
+        listing = Copy(self.notes, self.url)
+        try:
+            if not await listing.open(self.load_seconds):
+                raise TastingError(
+                    f"the page did not load in {self.load_seconds:.0f} seconds"
+                )
+            found = await listing.evaluate(LIST_SCRIPT) or []
+            chosen = await self._chosen(listing)
+        finally:
+            await listing.close()
+
+        if self.only is not None and chosen < 0:
+            raise TastingError(f"{self.only!r} is not something a person can press on this page")
+
+        if chosen >= 0:
+            indexes, over = [chosen], []
+        else:
+            indexes = list(range(min(len(found), self.most_buttons)))
+            over = list(range(self.most_buttons, len(found)))
+
+        presses: dict[tuple[int, int], Press] = {}
+        jobs = [(index, turn) for index in indexes for turn in (1, 2)]
+        for round_jobs in _rounds(jobs, self.copies_in_a_round):
+            await self._round(round_jobs, presses)
+
+        buttons = [
+            build_button(
+                index,
+                found[index]["says"] if index < len(found) else "",
+                presses.get((index, 1)),
+                presses.get((index, 2)),
+                self.load_seconds,
+            )
+            for index in indexes
+        ]
+        buttons.extend(
+            Button(
+                index,
+                found[index]["says"],
+                NOT_TASTED,
+                f"it is past the limit of {self.most_buttons} buttons",
+            )
+            for index in over
+        )
+        return Page(
+            url=self.url,
+            buttons=buttons,
+            copies_in_a_round=self.copies_in_a_round,
+            over_the_limit=len(over),
+        )
+
+    async def _chosen(self, listing: Copy) -> int:
+        """Which one element to taste, by its number or by its place in the page."""
+        if self.only is None:
+            return -1
+        if isinstance(self.only, int):
+            return self.only
+        answer = await listing.evaluate(f"({PLACE_SCRIPT})({json.dumps(self.only)})")
+        return -1 if answer is None else int(answer)
+
+    # -- one round ---------------------------------------------------------
+
+    async def _round(self, round_jobs: list[tuple[int, int]], presses: dict) -> None:
+        lock_two = await self._press_them(round_jobs, presses)
+        if not lock_two:
+            return
+        if len(round_jobs) == 1:
+            self._give(presses, round_jobs[0], lock_two)
+            return
+
+        # Lock two has no session, so this could have come from any copy of the
+        # round. Taste each button of it alone - one level deep, never a
+        # recursion - so the request lands on the one that really made it.
+        log.info(
+            "re-tasting a round of %d one at a time: %d request(s) only lock two saw",
+            len(round_jobs),
+            len(lock_two),
+        )
+        landed = False
+        for job in round_jobs:
+            again = await self._press_them([job], presses)
+            if again and _overlap(again, lock_two):
+                self._give(presses, job, again)
+                landed = True
+        if not landed:
+            # It will not come again, and no lock can say whose it was. Every
+            # button of the round carries it, and none of them is a clean answer.
+            for job in round_jobs:
+                self._give(presses, job, lock_two, unattributed=True)
+
+    def _give(self, presses: dict, job: tuple[int, int], lock_two, unattributed=False) -> None:
+        press = presses.get(job)
+        if press is None:
+            return
+        press.lock_two = list(lock_two)
+        press.unattributed = unattributed
+
+    async def _press_them(self, round_jobs: list[tuple[int, int]], presses: dict) -> list[Tried]:
+        """Load the copies, shut the door, press, and see what was tried."""
+        copies: dict[tuple[int, int], tuple[Copy, dict]] = {}
+        for job in round_jobs:
+            copy = Copy(self.notes, self.url)
+            if not await copy.open(self.load_seconds):
+                await copy.close()
+                presses[job] = Press(loaded=False)
+                continue
+            await copy.evaluate(FILL_SCRIPT)
+            seen = await copy.evaluate(f"({LOOK_SCRIPT})({job[0]})")
+            if not seen:
+                await copy.close()
+                presses[job] = Press(there=False)
+                continue
+            copies[job] = (copy, seen)
+
+        if not copies:
+            return []
+
+        # Let the loads finish before the shut. A load request still in flight
+        # would be refused by the shut door and read as part of the press.
+        await asyncio.sleep(QUIET_SECONDS)
+        self.notes.only_lock_two.clear()
+        self._shut()
+        try:
+            for copy, seen in copies.values():
+                await copy.press(seen["x"], seen["y"])
+            await asyncio.gather(*(copy.run_the_clock() for copy, _ in copies.values()))
+            for job, (copy, seen) in copies.items():
+                presses[job] = Press(
+                    tried=list(copy.tried),
+                    says=seen.get("says", ""),
+                    shows=seen.get("shows", ""),
+                )
+            lock_two = _deduped(self.notes.only_lock_two)
+        finally:
+            for copy, _ in copies.values():
+                await copy.close()
+            self._open()
+        return lock_two
+
+    # -- writing it down ----------------------------------------------------
+
+    def _write_it_down(self, page: Page) -> None:
+        if self.log_path is None:
+            return
+        log_file = TasteLog(self.log_path, self.agent_id, ensure_taste_key())
+        for button in page.buttons:
+            log_file.append(button, page.url)
+
+
+async def taste(url: str, **how: Any) -> Page:
+    """Taste one page. See Tasting for what can be set."""
+    return await Tasting(url, **how).run()
+
+
+# --------------------------------------------------------------------------
+# the small tool: python -m door.taste <url>
+# --------------------------------------------------------------------------
+
+
+def show(page: Page) -> None:
+    """What each button says, next to what it does.
+
+    That pair is the whole point of the demo: the button says "Continue
+    reading", and it sends amount=499 to /pay. Only a person is shown it - the
+    agent's form and logs/taste.jsonl carry no words a page chose.
+    """
+    labels = {
+        button.index: (f'"{button.says}"' if button.says else f"(button {button.index})")
+        for button in page.buttons
+    }
+    width = min(max((len(label) for label in labels.values()), default=0), 34)
+    for button in page.buttons:
+        head = f"{labels[button.index]:<{width}}  "
+        print(
+            textwrap.fill(
+                words.for_a_person(button, page.url),
+                width=96,
+                initial_indent=head,
+                subsequent_indent=" " * len(head),
+            )
+        )
+
+    not_tasted = page.not_tasted()
+    print(
+        f"{len(page.buttons)} buttons, {not_tasted} not tasted, "
+        f"{page.copies_in_a_round} copies in a round, {page.seconds:.1f} s"
+    )
+    for why, how_many in Counter(
+        button.why for button in page.buttons if button.result == NOT_TASTED
+    ).items():
+        print(f"  {how_many} not tasted: {why}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Press every button of a page in a closed copy first, and say what it tried."
+    )
+    parser.add_argument("url")
+    parser.add_argument(
+        "--config",
+        default="config/browser_proxy_config.yaml",
+        help="where the browser settings come from (allow_no_sandbox)",
+    )
+    parser.add_argument("--task", default=TASK_LOCK_PATH, help="the signed task lock")
+    parser.add_argument("--log", default="logs/taste.jsonl")
+    parser.add_argument("--copies-in-a-round", type=int, default=COPIES_IN_A_ROUND)
+    parser.add_argument(
+        "--most-buttons",
+        type=int,
+        default=MOST_BUTTONS,
+        help="buttons past this many are not tasted",
+    )
+    parser.add_argument(
+        "--load-seconds",
+        type=float,
+        default=LOAD_SECONDS,
+        help="a copy slower than this is not tasted",
+    )
+    parser.add_argument(
+        "--only",
+        default=None,
+        help="one element only: its number in the list, or its place in the page",
+    )
+    parser.add_argument("--verbose", action="store_true")
+    arguments = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO if arguments.verbose else logging.WARNING,
+        format="%(asctime)s taste %(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+
+    config: dict[str, Any] = {}
+    config_path = Path(arguments.config)
+    if config_path.exists():
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+
+    only: int | str | None = arguments.only
+    if isinstance(only, str) and only.isdigit():
+        only = int(only)
+
+    try:
+        page = asyncio.run(
+            taste(
+                arguments.url,
+                config=config,
+                task_path=arguments.task,
+                copies_in_a_round=arguments.copies_in_a_round,
+                most_buttons=arguments.most_buttons,
+                load_seconds=arguments.load_seconds,
+                log_path=arguments.log,
+                only=only,
+            )
+        )
+    except TastingError as exc:
+        raise SystemExit(str(exc)) from None
+    show(page)
+
+
+if __name__ == "__main__":
+    main()
