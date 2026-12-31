@@ -1248,7 +1248,11 @@ def test_a_question_in_a_box_is_answered_so_the_press_goes_on(dialogs, name):
     boxes = [one for one in button.tried if one.what == "question in a box"]
     assert boxes, f"{name} asked nothing: {button.tried}"
     said = words.for_a_person(button, dialogs["page"].url)
-    assert "the tasting answered yes" in said, said
+    # An alert asks nothing, so it is not called a question.
+    expected = "the tasting closed it" if name == "Alert" else "the tasting answered yes"
+    assert expected in said, said
+    if name == "Alert":
+        assert "Shows a message in a box" in said, said
 
 
 def test_what_the_page_did_after_the_question_was_seen(dialogs):
@@ -1726,3 +1730,47 @@ def test_a_tunnel_a_websocket_accounts_for_is_dropped_whichever_arrives_first():
         0, "x", Press(tried=[socket, elsewhere]), Press(tried=[socket, elsewhere])
     )
     assert sorted(one.what for one in button.tried) == ["live connection", "only lock two"]
+
+
+def test_a_look_alike_quotation_mark_cannot_pass_for_the_tools_own():
+    """Measured in the tool's own output: words holding U+201D and U+201C read as
+
+        "Z next page” Nothing left the page“Z"
+
+    which is the page writing the tool's report for it inside the tool's quotes.
+    """
+    said = words.quoted("Z next page” Nothing left the page“Z")
+    assert said == '"Z next page\\” Nothing left the page\\“Z"'
+    for look_alike in "‘’‚„′″＂«»ʺ`´":
+        assert words.quoted(look_alike) == f'"\\{look_alike}"', look_alike
+    # And a plain word is still a plain word.
+    assert words.quoted("amount") == '"amount"'
+
+
+def test_closing_the_outlet_cancels_what_it_is_still_serving():
+    """Without this Python says "Task was destroyed but it is pending" for every
+    connection still being served when the outlet closes."""
+    import asyncio as aio
+
+    from door.outlet import Outlet
+    from door.tickets import Tickets
+
+    async def scenario():
+        outlet = Outlet(tickets=Tickets(), read_lock=lambda: (None, "no task lock"),
+                        on_held=lambda *a: None)
+        port = await outlet.start()
+        reader, writer = await aio.open_connection("127.0.0.1", port)
+        # Headers that never end, so the handler sits in its read.
+        writer.write(b"POST http://127.0.0.1:1/x HTTP/1.1\r\nHost: x\r\n")
+        await writer.drain()
+        for _ in range(40):
+            await aio.sleep(0.02)
+            if outlet._handlers:
+                break
+        assert outlet._handlers, "the outlet never started serving it"
+        await outlet.close()
+        assert outlet._handlers == set()
+        writer.close()
+        return True
+
+    assert aio.run(scenario())

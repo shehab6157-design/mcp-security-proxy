@@ -43,6 +43,22 @@ WAS_CUT = "..."
 # private use, and the unassigned.
 HIDDEN_CATEGORIES = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
 
+# Anything that could pass for the straight quote this puts round a page's text.
+# Measured: words holding U+201D and U+201C came out as Z next page, curly quote,
+# Nothing left the page, curly quote, Z - inside the tool's own straight quotes,
+# and reading like the tool's own words. The Pi and Pf categories cover the curly
+# pairs and the guillemets; these are the rest, which sit in other categories.
+OTHER_QUOTE_LOOKALIKES = frozenset(
+    "\u201a\u201e"  # low quotation marks, category Ps
+    "\u2032\u2033\u2034\u2035\u2036\u2037"  # primes
+    "\u301d\u301e\u301f"  # the CJK quotation marks
+    "\uff02\uff07"  # fullwidth quotation mark and apostrophe
+    "\u02ba\u02bb\u02bc\u02dd"  # modifier letters that look like quotes
+    "\u00b4`"  # acute accent and backtick
+)
+
+MUST_BE_ESCAPED = frozenset('"\\') | OTHER_QUOTE_LOOKALIKES
+
 
 def quoted(text: Any, most: int = MOST_CHARACTERS) -> str:
     """One piece of a page's own text, as a person may safely be shown it.
@@ -57,7 +73,8 @@ def quoted(text: Any, most: int = MOST_CHARACTERS) -> str:
       so the quotes are what tells the tool's own words from the page's;
 
       words holding a double quote broke the line open, so a quote inside is
-          escaped;
+          escaped - and so is anything that could pass for one, the curly pairs
+          and the primes and the guillemets included;
 
       words holding ESC[2K ESC[1A reached the terminal raw and erased the line
           above, so control and format characters are dropped rather than shown.
@@ -74,7 +91,12 @@ def quoted(text: Any, most: int = MOST_CHARACTERS) -> str:
     )
     if len(said) > most:
         said = said[: most - len(WAS_CUT)] + WAS_CUT
-    said = said.replace("\\", "\\\\").replace('"', '\\"')
+    said = "".join(
+        "\\" + character
+        if character in MUST_BE_ESCAPED or unicodedata.category(character) in ("Pi", "Pf")
+        else character
+        for character in said
+    )
     return f'"{said}"'
 
 
@@ -184,6 +206,9 @@ def _other_for_a_person(one: Any, page: str) -> str:
     if one.what == "asks":
         return f"Asks for {quoted(one.detail)}."
     if one.what == "question in a box":
+        if one.kind == "alert":
+            shown = f" It said {quoted(one.detail)}." if one.detail else ""
+            return f"Shows a message in a box; the tasting closed it.{shown}"
         asked = f" It asked {quoted(one.detail)}." if one.detail else ""
         box = quoted(one.kind) if one.kind else "box"
         return f"Asks a question in a {box}; the tasting answered yes.{asked}"
@@ -358,7 +383,11 @@ def for_the_agent(button: Any, page: str, task_sites: tuple[str, ...] = ()) -> s
         elif one.what == "asks":
             parts.append("asks for a permission")
         elif one.what == "question in a box":
-            parts.append("asks a question in a box, which the tasting answered yes")
+            parts.append(
+                "shows a message in a box, which the tasting closed"
+                if one.kind == "alert"
+                else "asks a question in a box, which the tasting answered yes"
+            )
         elif one.what == "worker":
             parts.append("starts a helper script")
         elif one.what == "new window":

@@ -95,6 +95,11 @@ class Outlet:
         # Every connection being served right now, so close() can end them
         # rather than wait for whoever is on the other end.
         self._open: set[asyncio.StreamWriter] = set()
+        # The task serving each of them. asyncio.start_server makes one per
+        # connection and does not hand them back, so close() has nothing to
+        # cancel without this - and Python then says "Task was destroyed but it
+        # is pending" for every connection still being served.
+        self._handlers: set[asyncio.Task] = set()
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._handle, self.host, 0)
@@ -140,6 +145,9 @@ class Outlet:
             except (ConnectionError, OSError, RuntimeError):
                 pass
         self._open.clear()
+        for handler in list(self._handlers):
+            handler.cancel()
+        self._handlers.clear()
         self.shut()
         try:
             async with asyncio.timeout(CLOSE_SECONDS):
@@ -153,6 +161,9 @@ class Outlet:
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         connection = h11.Connection(h11.SERVER)
         self._open.add(writer)
+        serving = asyncio.current_task()
+        if serving is not None:
+            self._handlers.add(serving)
         try:
             request = await self._read_request(connection, reader)
             if request is None:
@@ -176,10 +187,15 @@ class Outlet:
 
             self._held(method, target, "lock one never released it")
             await self._refuse(connection, writer)
+        except asyncio.CancelledError:
+            # close() cancelled it. The connection is going either way.
+            pass
         except (h11.ProtocolError, ConnectionError, asyncio.IncompleteReadError) as exc:
             log.debug("outlet: %s", exc)
         finally:
             self._open.discard(writer)
+            if serving is not None:
+                self._handlers.discard(serving)
             writer.close()
             try:
                 await writer.wait_closed()

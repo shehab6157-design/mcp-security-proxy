@@ -1207,6 +1207,7 @@ def _merge_one(mine: Tried, yours: Tried) -> Tried:
         resource_type=mine.resource_type,
         unreadable=mine.unreadable,
         detail=mine.detail,
+        kind=mine.kind,
         when=mine.when,
         after_the_clock=mine.after_the_clock,
         # The larger of the two: a retrying connection does not stop at the same
@@ -1239,6 +1240,7 @@ def _only_marked(one: Tried) -> Tried:
         resource_type=one.resource_type,
         unreadable=one.unreadable,
         detail=one.detail,
+        kind=one.kind,
         when=one.when,
         after_the_clock=one.after_the_clock,
         times=one.times,
