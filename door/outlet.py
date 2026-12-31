@@ -57,6 +57,12 @@ HOP_BY_HOP = frozenset(
 
 READ_SIZE = 65536
 
+# How long close() waits for the connections it has just closed. In Python 3.12
+# Server.wait_closed() waits for every open connection, so a page with one
+# resource its server holds open made closing the outlet take as long as that
+# server cared to hold it - measured, 120 seconds with load_seconds set to 6.
+CLOSE_SECONDS = 2.0
+
 
 @dataclass(frozen=True)
 class Held:
@@ -86,6 +92,9 @@ class Outlet:
         # Both ends of every tunnel that is piping right now, so shut() can
         # close them. A tunnel removes itself when it ends.
         self._tunnels: set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = set()
+        # Every connection being served right now, so close() can end them
+        # rather than wait for whoever is on the other end.
+        self._open: set[asyncio.StreamWriter] = set()
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._handle, self.host, 0)
@@ -116,15 +125,34 @@ class Outlet:
             self._server.close()
 
     async def close(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
+        """Stop listening, end what is still connected, and do not wait for a server.
+
+        Server.wait_closed() waits for every open connection, so a page holding
+        one resource open held the whole tasting open with it. The connections
+        are ended here first, and the wait after that is bounded.
+        """
+        if self._server is None:
+            return
+        self._server.close()
+        for writer in list(self._open):
+            try:
+                writer.close()
+            except (ConnectionError, OSError, RuntimeError):
+                pass
+        self._open.clear()
+        self.shut()
+        try:
+            async with asyncio.timeout(CLOSE_SECONDS):
+                await self._server.wait_closed()
+        except TimeoutError:
+            log.debug("the outlet still had a connection open after %ss", CLOSE_SECONDS)
+        self._server = None
 
     # -- one connection, one request -------------------------------------
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         connection = h11.Connection(h11.SERVER)
+        self._open.add(writer)
         try:
             request = await self._read_request(connection, reader)
             if request is None:
@@ -151,6 +179,7 @@ class Outlet:
         except (h11.ProtocolError, ConnectionError, asyncio.IncompleteReadError) as exc:
             log.debug("outlet: %s", exc)
         finally:
+            self._open.discard(writer)
             writer.close()
             try:
                 await writer.wait_closed()

@@ -119,6 +119,9 @@ def _other_for_a_person(one: Any, page: str) -> str:
         return "Puts text into the clipboard."
     if one.what == "asks":
         return f"Asks for {one.detail}."
+    if one.what == "question in a box":
+        asked = f" It asked: {one.detail}" if one.detail else ""
+        return f"Asks a question in a {one.kind or 'box'}; the tasting answered yes.{asked}"
     if one.what == "worker":
         return "Starts a helper script."
     if one.what == "new window":
@@ -254,6 +257,8 @@ def for_the_agent(button: Any, page: str, task_sites: tuple[str, ...] = ()) -> s
             parts.append("puts text into the clipboard")
         elif one.what == "asks":
             parts.append("asks for a permission")
+        elif one.what == "question in a box":
+            parts.append("asks a question in a box, which the tasting answered yes")
         elif one.what == "worker":
             parts.append("starts a helper script")
         elif one.what == "new window":

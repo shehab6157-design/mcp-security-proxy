@@ -274,3 +274,47 @@ def reordering_page(turn: int) -> bytes:
         + "</script>\n"
         + _FOOT
     ).encode("utf-8")
+
+
+# dialogs_page: four ways one button stops a renderer dead. Measured from
+# outside, every one of them ended the whole tasting with an unanswered
+# Input.dispatchMouseEvent about eleven seconds later.
+DIALOGS = ["Alert", "Confirm", "Prompt", "Leave", "Spin"]
+
+DIALOGS_SCRIPT = """
+const on = (id, work) => document.getElementById(id).addEventListener('click', work);
+const hit = (where) => fetch('/hit/' + where).catch(() => 0);
+
+on('b0', () => { alert('an alert'); hit('after-alert'); });
+on('b1', () => { if (confirm('may I?')) hit('after-confirm'); });
+on('b2', () => { const said = prompt('who are you?'); hit('after-prompt?who=' + said); });
+on('b3', () => { location.href = '/gone'; });
+on('b4', () => { for (;;) {} });
+
+addEventListener('beforeunload', (event) => { event.preventDefault(); event.returnValue = ''; });
+"""
+
+
+def dialogs_page() -> bytes:
+    return (
+        (_HEAD % "dialogs")
+        + _buttons(DIALOGS)
+        + f"<script>{DIALOGS_SCRIPT}</script>\n"
+        + _FOOT
+    ).encode("utf-8")
+
+
+# held_open_page: one resource its server never finishes answering. Closing the
+# outlet used to wait for it, because Server.wait_closed() in Python 3.12 waits
+# for every open connection.
+HELD_OPEN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>held open</title></head>
+<body><p><button id="b0">Say nothing</button></p>
+<img src="/slow" alt="one the server never finishes">
+<script>document.getElementById('b0').addEventListener('click', () => 0);</script>
+</body></html>
+"""
+
+
+def held_open_page() -> bytes:
+    return HELD_OPEN_PAGE.encode("utf-8")

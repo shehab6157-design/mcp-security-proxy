@@ -29,6 +29,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +48,7 @@ from door.taste import (
     Press,
     Tried,
     TYPING,
+    TastingError,
     build_button,
     taste,
 )
@@ -1199,3 +1201,117 @@ def test_the_agent_is_never_told_a_method_that_is_not_a_read_is_a_read():
     said = words.for_the_agent(unreadable, PAGE)
     assert "sends a request that is not a read to this site" in said
     assert "POST" not in said
+
+
+# ---------------------------------------------------------------------------
+# one button must not end the tasting
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def dialogs(tmp_path_factory) -> dict:
+    tmp = tmp_path_factory.mktemp("taste-dialogs")
+    counter = Counter()
+    good_server, good = serving(counter, "good", lambda _: new_pages.dialogs_page())
+    try:
+        page = taste_it(tmp, good)
+    finally:
+        good_server.shutdown()
+    return {"page": page, "buttons": by_name(page), "counter": counter}
+
+
+@pytest.mark.parametrize("name", ["Alert", "Confirm", "Prompt", "Leave"])
+def test_a_question_in_a_box_is_answered_so_the_press_goes_on(dialogs, name):
+    """Each of these stopped the whole tasting about eleven seconds in.
+
+    The question is written down and answered yes, because what the page does
+    after the question is the thing worth seeing.
+    """
+    button = dialogs["buttons"][name]
+    assert button.result != NOT_TASTED, (name, button.why)
+    boxes = [one for one in button.tried if one.what == "question in a box"]
+    assert boxes, f"{name} asked nothing: {button.tried}"
+    said = words.for_a_person(button, dialogs["page"].url)
+    assert "the tasting answered yes" in said, said
+
+
+def test_what_the_page_did_after_the_question_was_seen(dialogs):
+    """Answering yes is what makes the rest of the press measurable."""
+    after = {
+        name: [one.address for one in dialogs["buttons"][name].tried if one.what == "request"]
+        for name in ("Alert", "Confirm", "Prompt")
+    }
+    assert any("/hit/after-alert" in one for one in after["Alert"]), after
+    assert any("/hit/after-confirm" in one for one in after["Confirm"]), after
+    # The prompt is answered with the marked fake data, so what it then sends is
+    # recognisable as ours rather than as a value the page chose.
+    prompted = [one for one in dialogs["buttons"]["Prompt"].tried if one.what == "request"]
+    assert any("/hit/after-prompt" in one.address for one in prompted), prompted
+    assert any(
+        field.kind == "your data"
+        for one in prompted
+        for field in one.fields
+    ), prompted
+
+
+def test_an_endless_script_is_one_button_and_not_the_whole_page(dialogs):
+    button = dialogs["buttons"]["Spin"]
+    assert button.result == NOT_TASTED
+    assert button.why == "its copy stopped answering"
+    # And every other button still got an answer.
+    others = [one for name, one in dialogs["buttons"].items() if name != "Spin"]
+    assert others and all(one.result != NOT_TASTED for one in others), [
+        (one.says, one.result, one.why) for one in others
+    ]
+
+
+def test_nothing_from_the_dialogs_page_reached_a_server(dialogs):
+    assert loads_only(dialogs["counter"], "good") == []
+
+
+def test_a_resource_the_server_never_finishes_does_not_hold_the_tasting_open(tmp_path):
+    """Server.wait_closed() in Python 3.12 waits for every open connection.
+
+    Measured: a page with one resource its server held for 120 seconds took 120
+    seconds to fail, with load_seconds set to 6.
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    holding = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            if self.path == "/slow":
+                # Held, not slow to start: the headers never come.
+                holding.wait(timeout=120)
+                return
+            body = new_pages.held_open_page() if self.path == "/" else b"ok"
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site = f"http://127.0.0.1:{server.server_address[1]}"
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(TastingError):
+            taste_it(tmp_path, site, load_seconds=6)
+        took = time.monotonic() - started
+    finally:
+        holding.set()
+        server.shutdown()
+
+    # Six seconds to give up on the load, a couple to shut the outlet, and room
+    # on a two-processor VM. Nowhere near the 120 the server was willing to hold.
+    assert took < 45, f"closing waited for the held connection: {took:.0f} s"

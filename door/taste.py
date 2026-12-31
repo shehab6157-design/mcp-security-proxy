@@ -165,6 +165,9 @@ class Tried:
     unreadable: bool = False
     shown_address: str = ""
     detail: str = ""
+    # A further kind, for things that are not requests: which sort of box a
+    # question was asked in, for instance.
+    kind: str = ""
     # Which part of the tasting this happened in. Filling a field and closing a
     # document are both things a page can act on, and a page that sends then
     # used to get it out, so both are inside the shut now and both are said.
@@ -492,6 +495,8 @@ class Notes:
         # so watching() stops being true, and what lock two refuses then is
         # exactly what this is here to catch.
         self.closing = False
+        # Tasks answering dialog boxes, kept so they are not collected mid-flight.
+        self._answering: set[asyncio.Task] = set()
 
     def watching(self) -> bool:
         return any(copy.watching for copy in self.copies.values())
@@ -524,6 +529,9 @@ class Notes:
             return
 
         copy = self.copies.get(session)
+        if method == "Page.javascriptDialogOpening":
+            self._a_question_in_a_box(session, copy, params)
+            return
         if method == "Page.windowOpen":
             # Measured: a popup's own document request is aborted by Chrome
             # before Fetch, before lock two and before any server - so this
@@ -627,6 +635,42 @@ class Notes:
             return "", True
         body = answer.get("postData")
         return (str(body), False) if body is not None else ("", True)
+
+    def _a_question_in_a_box(self, session: str, copy: Copy | None, params: dict) -> None:
+        """An alert, a confirm, a prompt or a beforeunload question.
+
+        Any of them stops the renderer dead until it is answered, and a tasting
+        that does not answer loses the whole page: measured, every one of the
+        four ended the run with an unanswered Input.dispatchMouseEvent about
+        eleven seconds later.
+
+        So it is written down and answered yes - with the marked fake text for a
+        prompt - because what the page does after the question is the thing worth
+        seeing, and the sentence says the tasting answered.
+        """
+        self._note(
+            copy,
+            Tried(
+                what="question in a box",
+                kind=str(params.get("type", "")),
+                detail=str(params.get("message", "")),
+            ),
+        )
+        answering = asyncio.create_task(
+            self._answer_the_box(session, params.get("type", "") == "prompt")
+        )
+        self._answering.add(answering)
+        answering.add_done_callback(self._answering.discard)
+
+    async def _answer_the_box(self, session: str, is_a_prompt: bool) -> None:
+        try:
+            await self.send(
+                "Page.handleJavaScriptDialog",
+                {"accept": True, **({"promptText": MARK} if is_a_prompt else {})},
+                session,
+            )
+        except CdpError as exc:
+            log.debug("answering a dialog: %s", exc)
 
     def _child(self, parent_session: str, params: dict[str, Any]) -> None:
         info = params.get("targetInfo") or {}
@@ -772,21 +816,31 @@ class Copy:
         self.when = PRESS
         self.watching = True
         for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
-            await self.notes.send(
-                "Input.dispatchMouseEvent",
-                {
-                    "type": kind,
-                    "x": x,
-                    "y": y,
-                    "button": "none" if kind == "mouseMoved" else "left",
-                    "clickCount": 0 if kind == "mouseMoved" else 1,
-                },
-                self.session,
-            )
+            try:
+                await self.notes.send(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": kind,
+                        "x": x,
+                        "y": y,
+                        "button": "none" if kind == "mouseMoved" else "left",
+                        "clickCount": 0 if kind == "mouseMoved" else 1,
+                    },
+                    self.session,
+                )
+            except CdpError as exc:
+                # An endless script in a click handler leaves the renderer
+                # unable to answer anything. That is one button that cannot be
+                # tasted, not a tasting that is over.
+                log.debug("pressing: %s", exc)
+                self.answering = False
+                return
             await asyncio.sleep(0.03)
 
     async def run_the_clock(self) -> None:
         """25 hours in about a second, so a button that waits goes off here."""
+        if not self.answering:
+            return
         await asyncio.sleep(PRESS_SECONDS)
         try:
             await self.notes.send(
@@ -800,6 +854,7 @@ class Copy:
             )
         except CdpError as exc:
             log.debug("setVirtualTimePolicy: %s", exc)
+            self.answering = False
             return
         try:
             async with asyncio.timeout(CLOCK_WAIT_SECONDS):
@@ -980,6 +1035,8 @@ def build_button(
             return Button(index, says, NOT_TASTED, "no part of it is inside the window")
         if not press.the_same:
             return Button(index, says, NOT_TASTED, "the button is not the same in a fresh copy")
+        if not press.answering:
+            return Button(index, says, NOT_TASTED, "its copy stopped answering")
 
     ours = sorted(first.tried, key=_shape)
     theirs = sorted(second.tried, key=_shape)
@@ -1484,6 +1541,11 @@ def main() -> None:
         )
     except TastingError as exc:
         raise SystemExit(str(exc)) from None
+    except CdpError as exc:
+        # One copy that stops answering is one button; a browser that stops
+        # answering is the whole tasting, and it says so in one line rather than
+        # printing a traceback at a person.
+        raise SystemExit(f"the tasting's browser stopped answering: {exc}") from None
     show(page)
 
 
