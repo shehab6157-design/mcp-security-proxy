@@ -344,6 +344,31 @@ context is disposed of, waiting for a page to stop drawing, and one control copy
 what the difference buys. The demo page above - two buttons, six copies - takes 16.7 seconds,
 where it used to take 5.
 
+**Where the seconds of a one-button tasting go.** Part 3 puts one of these in front of every
+click, so this is measured on its own: `--only` on the demo page, four copies - one to list the
+page, one control, and two presses - at the default round size.
+
+| Wait | Times | Seconds | Could it be shorter? |
+| --- | --- | --- | --- |
+| waiting for the page to stop drawing | 4 | 5.1 | **No.** 3.5 s of it is the one listing copy waiting out a button drawn after the load event; the other three wait about 0.5 s each for stillness. Shortening either loses the late-drawn button. |
+| taking each document down, and disposing of it | 4 | 2.0 | **Half of it.** The 0.45 s window is flat; waiting only until the copy has gone quiet would keep the `pagehide` finding and cost about half as much. |
+| running the clock 25 hours ahead | 3 | 1.8 | **No.** This is what catches a button that waits for tomorrow. |
+| opening a copy: context, tab, navigate, load event | 4 | 1.5 | Not a wait - Chrome doing the work. |
+| waiting for lock two to go quiet | 3 | 0.9 | **Yes, all of it.** A backstop only, 0.3 s a round: taking the document down first is what actually catches what a page sends as it closes. It could be skipped whenever lock two refused nothing during the close. |
+| waiting for the press to stop trying things | 3 | 0.8 | **No.** This is the window that keeps a press on the near side of the clock, and it is the only thing stopping a press being taken out as the page's own doing. |
+| starting Chrome and opening the door | 1 | 0.5 | No. |
+| filling the fields and measuring the element | 2 | 0.4 | **No.** 0.2 s of it is the settle that puts a fetch an input event starts into the typing rather than into the press. |
+| the press itself, three mouse events | 2 | 0.2 | **No.** Mouse-down is where some tricks start, so all three are sent. |
+| closing the door, pausing the clock, counting the buttons | - | 0.1 | No. |
+| **the whole tasting** | | **12.3 to 12.6** | |
+
+The column sums to more than the whole because the two press copies of a round run at the same
+time: about 0.8 s is counted twice. The whole demo page - two buttons, six copies - is 16.9 s.
+
+So of about 12.4 seconds, **1.9 could come off without losing anything measured**: the quiet
+backstop (0.9) and about half the takedown window (1.0). Everything else is a wait that a
+finding depends on, and none of it has been shortened here.
+
 ## Components
 
 | Package    | Role |
