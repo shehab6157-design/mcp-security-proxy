@@ -288,3 +288,21 @@ def test_the_budget_starts_again_for_the_next_call(tmp_path):
             log.append(method="POST", address=f"http://x/{index}", reason="sends data", lock="one")
         log.end_call()
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2 * (LINES_PER_CALL + 1)
+
+
+def test_a_new_call_writes_the_rest_of_the_last_one_first(tmp_path):
+    """Requests held between two calls belong to no call, and were lost.
+
+    start_call zeroed the counter, so whatever the previous window could not
+    fit was never counted anywhere.
+    """
+    path = tmp_path / "door.jsonl"
+    log = HeldLog(path, "browser-agent")
+    log.start_call()
+    for index in range(LINES_PER_CALL + 30):
+        log.append(method="POST", address=f"http://x/{index}", reason="sends data", lock="one")
+    log.start_call()  # a new call, with no end_call in between
+
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == LINES_PER_CALL + 1
+    assert lines[-1]["reason"] == "30 more held requests in this call"

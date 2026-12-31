@@ -21,7 +21,7 @@ import anyio
 import httpx2 as httpx
 import pytest
 
-from door.door import CdpError, Door, door_for, held_summary
+from door.door import HELD_KEPT, CdpError, Door, door_for, held_summary
 from door.outlet import Held, Outlet
 from door.tickets import Tickets
 from proxy.audit_log import verify_chain
@@ -435,3 +435,16 @@ def test_a_broken_door_takes_the_browser_and_the_outlet_with_it(lab):
 
     assert results["chrome_alive"] is False, "the browser outlived the door"
     assert results["outlet"] == "refused", "lock two was still a way out"
+
+
+def test_the_door_keeps_a_count_and_the_last_hundred_held_requests(lab):
+    """A page can hold thousands. The log takes them; memory must not."""
+    live_task(lab, ["http://127.0.0.1:1"])
+    door = Door(door_config(lab))
+    for index in range(250):
+        door._write_held("POST", f"http://other.example/{index}", "http://other.example:80",
+                         "other site", "one")
+    assert door.held_count == 250
+    assert len(door.held) == HELD_KEPT
+    # The last ones, not the first: what just happened is what is worth seeing.
+    assert door.held[-1].site == "http://other.example:80"

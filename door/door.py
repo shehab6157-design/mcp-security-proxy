@@ -55,6 +55,11 @@ COMMAND_TIMEOUT_SECONDS = 10.0
 # How many held requests the agent is told about one by one.
 HELD_SHOWN_TO_AGENT = 5
 
+# How many held requests are kept in memory. A page can hold thousands, and
+# logs/door.jsonl is where all of them belong - this list is only so that
+# something can be looked at without reading the log back.
+HELD_KEPT = 100
+
 
 class CdpError(Exception):
     """Chrome answered a command with an error."""
@@ -90,7 +95,9 @@ class Door:
 
         self.held_log = HeldLog(config.get("door_log_path", "logs/door.jsonl"), self.agent_id)
         self.tickets = Tickets()
+        # The last HELD_KEPT of them, and how many there have been in all.
         self.held: list[Held] = []
+        self.held_count = 0
 
         self.error: str | None = None
         self.browser: Browser | None = None
@@ -368,6 +375,9 @@ class Door:
         """
         one = Held(method=method, site=site, reason=reason)
         self.held.append(one)
+        self.held_count += 1
+        if len(self.held) > HELD_KEPT:
+            del self.held[0]
         if self._call_held is not None:
             self._call_held.append(one)
         self.held_log.append(method=method, address=url, reason=reason, lock=which_lock)

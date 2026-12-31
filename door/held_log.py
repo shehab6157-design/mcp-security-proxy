@@ -96,10 +96,14 @@ class HeldLog:
         return last_hash
 
     def start_call(self) -> None:
-        """A new tool call: the per-call line budget starts again."""
-        with self._lock:
-            self._written_in_call = 0
-            self._over_the_cap = 0
+        """A new tool call: the per-call line budget starts again.
+
+        Whatever the last window did not fit is written first. Requests held
+        between two tool calls - by a page that is still running, or by Chrome
+        itself - belong to no call, and zeroing the counter here used to drop
+        their count on the floor.
+        """
+        self.end_call()
 
     def end_call(self) -> None:
         """Write the one line that sums up whatever did not fit."""
