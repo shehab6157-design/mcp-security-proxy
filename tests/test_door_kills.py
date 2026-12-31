@@ -87,7 +87,13 @@ def _start_door(tmp: Path, task_path: Path, guard_home: Path) -> tuple[subproces
         cwd=str(REPO),
         stdout=subprocess.DEVNULL,
         stderr=(tmp / "door_stderr.txt").open("w"),
-        env=dict(os.environ, PYTHONPATH=str(REPO), AGENT_GUARD_HOME=str(guard_home)),
+        # The two switches below are ignored without this.
+        env=dict(
+            os.environ,
+            PYTHONPATH=str(REPO),
+            AGENT_GUARD_HOME=str(guard_home),
+            DOOR_TESTING="1",
+        ),
     )
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:

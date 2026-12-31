@@ -25,12 +25,10 @@ browser:
   # with --no-sandbox and warns on stderr. Open nothing but your own test
   # pages with a browser started that way.
   allow_no_sandbox: true
-  # Both test-only. die_with_guard: false drops the parent-death signal, so the
-  # kill tests can measure lock two instead of measuring that signal.
-  # hold_seconds leaves a held request paused for that long before answering
-  # it, which is how a test gets a request that is really waiting.
-  die_with_guard: true
-  hold_seconds: 0
+  # There are two more keys, die_with_guard and hold_seconds, and they are not
+  # here on purpose: each one is a way out of the door, and they exist for the
+  # kill tests. The door ignores them unless DOOR_TESTING=1 is set, and says so
+  # on stderr.
 
 downstream:
   command: node_modules/.bin/playwright-mcp

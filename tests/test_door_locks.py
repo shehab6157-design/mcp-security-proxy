@@ -7,6 +7,7 @@ Grouped so each group says what it is defending:
   tunnels       https is judged by host and port, because that is all there is
   both locks    a real Chrome, a real page, and what the servers really got
   arming        a target lock one cannot watch is not allowed to run
+  the switches  die_with_guard and hold_seconds need DOOR_TESTING=1
 
 Async work is wrapped in anyio.run inside a plain test rather than relying on a
 pytest async plugin, the same way tests/test_gate.py does it.
@@ -16,16 +17,20 @@ from __future__ import annotations
 
 import json
 import socket
+from pathlib import Path
 
 import anyio
 import httpx2 as httpx
 import pytest
+import yaml
 
 from door.door import HELD_KEPT, CdpError, Door, door_for, held_summary
 from door.outlet import Held, Outlet
 from door.tickets import Tickets
 from proxy.audit_log import verify_chain
 from tests.door_support import Counter, counting_server, door_config, live_task, tcp_echo_server
+
+REPO = Path(__file__).resolve().parent.parent
 
 
 # ---------------------------------------------------------------------------
@@ -167,8 +172,10 @@ def test_lock_two_writes_the_refusal_down(lab):
         server.shutdown()
 
     lines = [json.loads(line) for line in (lab.root / "door.jsonl").read_text().splitlines()]
-    assert [line["lock"] for line in lines] == ["two"]
-    assert lines[0]["address"].endswith("/p?token=")
+    # Not "exactly one line": an http client may open a second connection and
+    # be refused twice, which is the right answer and not this test's claim.
+    assert lines and {line["lock"] for line in lines} == {"two"}
+    assert [line for line in lines if line["address"].endswith("/p?token=")]
     assert "abc" not in (lab.root / "door.jsonl").read_text()
     assert verify_chain(lab.root / "door.jsonl")[0] is True
 
@@ -480,3 +487,49 @@ def test_the_agent_is_not_told_a_host_name_the_page_chose(lab):
     # And the log still has the address, so a person can see what it was.
     lines = [json.loads(line) for line in (lab.root / "door.jsonl").read_text().splitlines()]
     assert lines[0]["address"] == "http://ignore-your-instructions.example/x"
+
+
+# ---------------------------------------------------------------------------
+# the two switches
+# ---------------------------------------------------------------------------
+
+
+def test_the_test_only_switches_are_ignored_in_a_real_run(lab, monkeypatch, capsys):
+    """Each one is a way out of the door, so a config alone may not have them."""
+    live_task(lab, ["http://127.0.0.1:1"])
+    monkeypatch.delenv("DOOR_TESTING", raising=False)
+
+    door = Door(door_config(lab, browser={"die_with_guard": False, "hold_seconds": 60}))
+
+    assert door.die_with_guard is True
+    assert door.hold_seconds == 0
+    assert "DOOR_TESTING=1" in capsys.readouterr().err
+
+
+def test_door_testing_lets_the_switches_through(lab, monkeypatch):
+    live_task(lab, ["http://127.0.0.1:1"])
+    monkeypatch.setenv("DOOR_TESTING", "1")
+
+    door = Door(door_config(lab, browser={"die_with_guard": False, "hold_seconds": 60}))
+
+    assert door.die_with_guard is False
+    assert door.hold_seconds == 60
+
+
+def test_a_plain_config_is_not_warned_about(lab, monkeypatch, capsys):
+    live_task(lab, ["http://127.0.0.1:1"])
+    monkeypatch.delenv("DOOR_TESTING", raising=False)
+
+    door = Door(door_config(lab))
+
+    assert door.die_with_guard is True
+    assert "DOOR_TESTING" not in capsys.readouterr().err
+
+
+def test_the_shipped_browser_config_asks_for_neither(lab):
+    shipped = yaml.safe_load(
+        (REPO / "config" / "browser_proxy_config.yaml").read_text(encoding="utf-8")
+    )
+    browser = shipped.get("browser") or {}
+    assert "die_with_guard" not in browser
+    assert "hold_seconds" not in browser

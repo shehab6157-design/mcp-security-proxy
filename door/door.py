@@ -24,6 +24,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import sys
 from collections import deque
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
@@ -88,10 +90,25 @@ class Door:
         self.agent_id = config.get("agent_id", "unknown-agent")
         self.task_path = config.get("task_path", TASK_LOCK_PATH)
         self.allow_no_sandbox = bool(browser_config.get("allow_no_sandbox", False))
+        # Two switches that only the tests may have. die_with_guard: false
+        # lets Chrome outlive a killed guard, which is how the kill tests
+        # measure lock two instead of the parent-death signal. hold_seconds
+        # leaves a held request paused, which is how they get a request that is
+        # really waiting. Either one in a real run is a way out of the door, so
+        # a config asking for them is ignored unless DOOR_TESTING=1 says the
+        # person meant it.
         self.die_with_guard = bool(browser_config.get("die_with_guard", True))
-        # Test-only: how long a held request is left paused before it is
-        # answered. The kill tests need a request that is really waiting.
         self.hold_seconds = float(browser_config.get("hold_seconds", 0))
+        if os.environ.get("DOOR_TESTING") != "1" and (
+            not self.die_with_guard or self.hold_seconds
+        ):
+            print(
+                "WARNING: die_with_guard and hold_seconds are for the tests only, and "
+                "were ignored. Set DOOR_TESTING=1 if you meant them.",
+                file=sys.stderr,
+            )
+            self.die_with_guard = True
+            self.hold_seconds = 0.0
 
         self.held_log = HeldLog(config.get("door_log_path", "logs/door.jsonl"), self.agent_id)
         self.tickets = Tickets()
