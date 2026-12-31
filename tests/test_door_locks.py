@@ -533,3 +533,22 @@ def test_the_shipped_browser_config_asks_for_neither(lab):
     browser = shipped.get("browser") or {}
     assert "die_with_guard" not in browser
     assert "hold_seconds" not in browser
+
+
+def test_the_shipped_policy_allows_none_of_the_three_dangerous_tools():
+    """A tool that fetches by itself is outside the browser, so outside the door.
+
+    browser_run_code - browser_run_code_unsafe in @playwright/mcp 0.0.88 - runs
+    its code with Node's vm module inside the tool's own process. Lock one
+    pauses what a browser asks for, and that tool asks the browser for nothing.
+    """
+    shipped = yaml.safe_load((REPO / "config" / "policy.yaml").read_text(encoding="utf-8"))
+    forbidden = {
+        "browser_run_code",
+        "browser_run_code_unsafe",
+        "browser_install",
+        "browser_file_upload",
+    }
+    for name, settings in (shipped.get("agents") or {}).items():
+        allowed = set(settings.get("allowed_tools") or [])
+        assert not (allowed & forbidden), f"{name} is allowed {sorted(allowed & forbidden)}"

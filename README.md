@@ -304,6 +304,15 @@ That instance is `browser-agent`, which `config/policy.yaml` gives only
 `browser_click` always asks, because a click is the one action whose target the gate
 cannot read.
 
+**Never add `browser_run_code`, `browser_install` or `browser_file_upload` to
+`allowed_tools`.** `@playwright/mcp` 0.0.88 spells the first one `browser_run_code_unsafe`,
+and it runs the code it is given with Node's `vm` module inside the tool's own process -
+outside the browser, and therefore outside the door. Lock one pauses what a browser asks
+for; a tool that fetches by itself asks the browser for nothing, so neither lock ever sees
+it. `browser_install` downloads a browser, and `browser_file_upload` hands a local file to
+a page. `config/policy.yaml` says the same thing next to the list, and a test checks that
+the shipped policy lists none of them.
+
 Because that config says `door: true`, the proxy opens the door first and starts
 `@playwright/mcp` with `--cdp-endpoint` pointing at the browser the door owns. The browser
 is never started any other way: handed no address, the Playwright tool would launch one of
@@ -346,12 +355,39 @@ itself:
   the page first and comparing what the real press does - which is the next step and does
   not exist yet. Until it does, this is open by construction and is tested as open.
 
-- **An allowed https site is all-or-nothing.** For `https` the door sees a `CONNECT` with
-  a host name and a port, and nothing else: no method, no path, no body. So a tunnel to a
-  site in the task lock is opened and everything inside it is invisible, and lock one's
-  method rule does not apply to it. Everything in this lab is plain http on localhost, so
-  this is a limit of the design rather than of the demo, and it is the reason the demo is
-  not over https.
+- **On an https site of the task, a WebSocket is the way out.** The earlier version of this
+  limit said an allowed https site was all-or-nothing, and that was wrong in the door's
+  favour and against it at once. Measured against a local https server, in
+  `tests/test_door_https.py`: lock one holds a `fetch` POST, a form POST, `sendBeacon` and
+  a worker's POST on https exactly as it does on http, and a `SIGKILL` while a POST waits
+  lets nothing out. Lock one watches the browser, not the wire, so TLS changes nothing
+  about what it can see.
+
+  What does get out is a WebSocket to the task's own https site. `Fetch` never sees a
+  WebSocket, and over https lock two has no second chance: it judged one `CONNECT` by its
+  host name and port, and everything inside that tunnel is bytes it cannot read. So the
+  page opens a socket to its own site and sends what it likes; nothing is held and nothing
+  is written to `logs/door.jsonl` - it is not a request the door refused, it is a request
+  the door never saw. Reads lock one cannot see either, a prerender and a service worker's
+  update check, reach the task's own site the same way, because lock two cannot check a
+  ticket inside a tunnel.
+
+  A WebSocket to any *other* https site is still refused, by the host name in its
+  `CONNECT`. That is the half the door does hold.
+
+- **A service worker makes a line on every later page load.** Once a site has registered
+  one, Chrome re-fetches its script by itself whenever a page from that site loads, and
+  that request is made outside any target the door is attached to - so `logs/door.jsonl`
+  gains one `lock one never released it` line per page load, for a read the site is
+  perfectly entitled to make. It is noise in the log, and it is the same mechanism as the
+  prerender: the line is there because lock two is the only lock that saw the request.
+
+- **A secret in the path of an address stays in the log.** Only the part after the question
+  mark is cut: `?token=abc` is written as `?token=`, and a part with no `=` becomes its
+  length. A path is not touched, so `https://site/reset/abc123` is logged whole. Cutting
+  paths too would leave a log that cannot tell `/pay` from `/save`, which is most of what
+  makes a held line worth reading - and the user part of an address, the other place a
+  secret hides, is cut.
 
 - **`about:`, `data:`, `blob:` and `chrome:` pass lock one.** None of them leave the
   computer, and holding them would break snapshots and inline images while stopping

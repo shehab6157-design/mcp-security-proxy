@@ -44,6 +44,13 @@ agents:
   # the gate cannot read: @playwright/mcp 0.0.88 passes an element reference
   # like "e5" plus a description the AGENT wrote, and no address at all.
   browser-agent:
+    # Never add browser_run_code, browser_install or browser_file_upload here.
+    # @playwright/mcp 0.0.88 spells the first one browser_run_code_unsafe, and
+    # it runs the code it is given with Node's vm module inside the tool's own
+    # process - outside the browser, so outside the door. Lock one pauses what
+    # a browser asks for; a tool that fetches by itself asks the browser for
+    # nothing, and neither lock ever sees it. browser_install downloads a
+    # browser, and browser_file_upload hands a local file to a page.
     allowed_tools: [browser_navigate, browser_snapshot, browser_click]
     always_ask: [browser_click]
     blocked_patterns:

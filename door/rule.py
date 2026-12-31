@@ -1,4 +1,8 @@
-"""The rule for one request, and the two cuts that make an address safe to keep.
+"""The rule for one request, and the two cuts an address gets before it is logged.
+
+The cuts are the user part and the values after the question mark. They are not
+a promise that what is left is safe: a secret in the path is kept, because a log
+that cannot tell /pay from /save is most of the way to useless.
 
 Everything the door decides is in decide(). It is a pure function over a
 method, an address and the signed task lock, so it can be tested without a
