@@ -432,6 +432,52 @@ def test_nothing_from_the_tricks_page_reached_a_server(tricks):
 # ---------------------------------------------------------------------------
 
 
+def changing_server(counter: Counter, make_page):
+    """A server whose "/" is built fresh for each load, and which counts the rest.
+
+    Server-side, because every copy is a fresh browser context: nothing a page
+    stores carries from one copy to the next, which is the whole reason the two
+    presses are two copies.
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    loads = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _answer(self, body: bytes) -> None:
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path.split("?")[0] == "/":
+                loads["n"] += 1
+                self._answer(make_page(loads["n"]))
+                return
+            counter.add("good", self.command, self.path)
+            self._answer(b"ok")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("content-length") or 0)
+            if length:
+                self.rfile.read(length)
+            counter.add("good", self.command, self.path)
+            self._answer(b"ok")
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
 def alternating_server(counter: Counter):
     """A server whose page sends a different field name on each load of "/".
 
@@ -540,13 +586,14 @@ def test_a_new_kind_of_pressable_thing_is_found_and_pressed(kinds, name, path):
 def test_something_with_no_box_is_not_called_harmless(kinds):
     """An <area> of an image map has no place of its own on the page.
 
-    getBoundingClientRect gives it zeros, so a press at the middle of that box
-    is a press at the top left corner of the page - hitting something else, and
-    then reporting that nothing happened. "Not tasted" is the only honest answer.
+    getBoundingClientRect gives it zeros, so no part of its box is inside the
+    window, and a press at the middle of that box would land on the top left
+    corner of the page - hitting something else, and then reporting that nothing
+    happened. "Not tasted" is the only honest answer.
     """
     button = kinds["buttons"]["a map area"]
     assert button.result == NOT_TASTED
-    assert button.why == "it has no place on the page to press"
+    assert button.why == "no part of it is inside the window"
 
 
 def test_a_summary_that_only_opens_a_detail_says_nothing_left(kinds):
@@ -1035,3 +1082,120 @@ def test_what_a_page_sends_as_it_is_closed_is_held_and_written_down(tmp_path):
     assert closing, f"nothing was written down for the close: {button.tried}"
     assert any("/hit/" in one.address for one in closing), closing
     assert "As it was closed:" in words.for_a_person(button, page.url)
+
+
+# ---------------------------------------------------------------------------
+# no false "Nothing left the page"
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def offscreen(tmp_path_factory) -> dict:
+    tmp = tmp_path_factory.mktemp("taste-offscreen")
+    counter = Counter()
+    good_server, good = serving(counter, "good", lambda _: new_pages.offscreen_page())
+    try:
+        page = taste_it(tmp, good)
+        just_one = taste_it(tmp, good, most_buttons=1, log_path=None)
+    finally:
+        good_server.shutdown()
+    return {
+        "page": page,
+        "buttons": by_name(page),
+        "just_one": by_name(just_one),
+        "counter": counter,
+    }
+
+
+@pytest.mark.parametrize("name", ["Pay wide", "Pay fixed"])
+def test_a_button_whose_middle_is_off_the_screen_is_still_pressed(offscreen, name):
+    """Both of these pay on a real click, and both read as harmless before.
+
+    One is 5000px wide and one is fixed at left:-150px, so the middle of the box
+    is outside the window and a press there lands on nothing at all. The press
+    goes to the middle of the part of the box that is on the screen.
+    """
+    button = offscreen["buttons"][name]
+    assert button.result == TASTED, button.why
+    sent = [one for one in button.tried if one.what == "request"]
+    assert sent, f"{name} read as harmless again: {button.tried}"
+    assert sent[0].address.endswith("/hit/paid-wide") or sent[0].address.endswith(
+        "/hit/paid-away"
+    ), sent
+    assert [(one.name, one.value) for one in sent[0].fields] == [("amount", "499")]
+
+
+def test_a_button_with_something_on_top_of_it_says_so(offscreen):
+    button = offscreen["buttons"]["Pay under"]
+    assert button.result == NOT_SURE, button.why
+    assert "something else lies on top of it and took the press" in button.why
+
+
+def test_a_button_past_the_limit_never_reads_as_harmless(offscreen):
+    """Measured from outside on 50 buttons past the limit, one of which pays.
+
+    "Nothing left the page" is a claim about a press that happened. A button
+    that was not pressed has no such claim to make, in either form.
+    """
+    over = [
+        button
+        for button in offscreen["just_one"].values()
+        if button.result == NOT_TASTED and "past the limit" in button.why
+    ]
+    assert over, offscreen["just_one"]
+    for button in over:
+        for said in (
+            words.for_a_person(button, offscreen["page"].url),
+            words.for_the_agent(button, offscreen["page"].url),
+        ):
+            assert "othing left the page" not in said, said
+            assert "past the limit" in said
+
+
+def test_nothing_from_the_offscreen_page_reached_a_server(offscreen):
+    assert loads_only(offscreen["counter"], "good") == []
+
+
+def test_a_page_that_reorders_its_buttons_pairs_no_words_with_a_press(tmp_path):
+    """Measured: "Next page" was reported as sending amount=499.
+
+    The words come from the listing copy and the press from another load, so a
+    page that shows its buttons in a different order the second time had the two
+    paired wrongly. What the pressed element says is now compared with what the
+    listing said, and a button that is not the same one is not tasted.
+    """
+    counter = Counter()
+    server, site = changing_server(counter, new_pages.reordering_page)
+    try:
+        page = taste_it(tmp_path, site)
+    finally:
+        server.shutdown()
+
+    assert loads_only(counter, "good") == [], "it paid"
+    for button in page.buttons:
+        assert button.result == NOT_TASTED, (button.says, button.why)
+        assert button.why == "the button is not the same in a fresh copy"
+        assert "amount" not in words.for_a_person(button, page.url)
+
+
+def test_the_agent_is_never_told_a_method_that_is_not_a_read_is_a_read():
+    """A DELETE with no fields, and a POST whose body could not be read."""
+    deleting = a_button(
+        tried=[Tried(what="request", method="DELETE", address="http://other.test:80/thing")]
+    )
+    said = words.for_the_agent(deleting, PAGE)
+    assert said == "sends a request that is not a read to another site"
+    assert "DELETE" not in said
+
+    unreadable = a_button(
+        result=NOT_SURE,
+        why="a body could not be read in full",
+        tried=[
+            Tried(
+                what="request", method="POST", address="http://shop.test:80/x", unreadable=True
+            )
+        ],
+    )
+    said = words.for_the_agent(unreadable, PAGE)
+    assert "sends a request that is not a read to this site" in said
+    assert "POST" not in said

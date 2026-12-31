@@ -215,3 +215,62 @@ document.getElementById('b0').addEventListener('click', () => 0);
 
 def closing_page() -> bytes:
     return CLOSING_PAGE.encode("utf-8")
+
+
+# offscreen_page: three buttons that all pay on a real click, and that a press at
+# the middle of the box misses. Measured from outside: the first two read as
+# "tasted, Nothing left the page" while paying 499 on a real click.
+OFFSCREEN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>offscreen</title></head>
+<body style="margin:0">
+<p><button id="wide" style="width:5000px">Pay wide</button></p>
+<p style="height:120px"></p>
+<p><button id="under" style="width:200px">Pay under</button></p>
+<button id="away" style="position:fixed;left:-150px;top:400px;width:300px">Pay fixed</button>
+<div id="sheet" style="position:absolute;background:#eee"></div>
+<script>
+const pay = (what) => fetch('/hit/paid-' + what, {method: 'POST', body: 'amount=499'})
+  .catch(() => 0);
+for (const name of ['wide', 'under', 'away']) {
+  document.getElementById(name).addEventListener('click', () => pay(name));
+}
+// A sheet laid exactly over one button, so that press lands on the sheet. It is
+// not pressable itself, so it is not one of the things this page offers.
+const box = document.getElementById('under').getBoundingClientRect();
+const sheet = document.getElementById('sheet').style;
+sheet.left = (box.left + scrollX) + 'px';
+sheet.top = (box.top + scrollY) + 'px';
+sheet.width = box.width + 'px';
+sheet.height = box.height + 'px';
+</script>
+</body></html>
+"""
+
+# The three, by the words on them, and what each one is for.
+OFFSCREEN = {
+    "Pay wide": "wider than the window",
+    "Pay under": "something lies on top of it",
+    "Pay fixed": "fixed, half outside the window",
+}
+
+
+def offscreen_page() -> bytes:
+    return OFFSCREEN_PAGE.encode("utf-8")
+
+
+# reordering_page: the same two buttons in a different order on a later load. The
+# words of one were being paired with the press of the other.
+def reordering_page(turn: int) -> bytes:
+    pay = '<button id="pay">Pay 499</button>'
+    next_one = '<button id="next">Next page</button>'
+    first, second = (next_one, pay) if turn == 1 else (pay, next_one)
+    return (
+        (_HEAD % "reordering")
+        + f"<p>{first}</p>\n<p>{second}</p>\n"
+        + "<script>\n"
+        + "document.getElementById('pay').addEventListener('click', () => "
+        + "fetch('/hit/paid', {method: 'POST', body: 'amount=499'}).catch(() => 0));\n"
+        + "document.getElementById('next').addEventListener('click', () => 0);\n"
+        + "</script>\n"
+        + _FOOT
+    ).encode("utf-8")

@@ -193,8 +193,10 @@ class Press:
     shows: str = ""
     there: bool = True
     placed: bool = True
+    the_same: bool = True
     loaded: bool = True
     answering: bool = True
+    covered: bool = False
     lock_two: list[Tried] = field(default_factory=list)
     unattributed: bool = False
 
@@ -254,14 +256,30 @@ LOOK_SCRIPT = """
   if (!el) return null;
   el.scrollIntoView({block: 'center'});
   const box = el.getBoundingClientRect();
+  // The middle of the box is not always on the screen: a button 5000px wide, or
+  // a fixed one at left:-150px, has its middle outside the window, and a press
+  // there lands on nothing while the button itself is plainly clickable. So the
+  // press goes to the middle of the part of the box that IS on the screen.
+  const left = Math.max(box.left, 0);
+  const top = Math.max(box.top, 0);
+  const right = Math.min(box.right, window.innerWidth);
+  const bottom = Math.min(box.bottom, window.innerHeight);
+  if (!(right > left && bottom > top)) {
+    return {says: says(el), shows: el.href || '', placed: false};
+  }
+  const x = (left + right) / 2;
+  const y = (top + bottom) / 2;
+  // Whatever is painted at that spot is what a real press would reach.
+  const onTop = document.elementFromPoint(x, y);
+  const covered = !(onTop && (onTop === el || el.contains(onTop) || onTop.contains(el)));
   return {
-    x: box.x + box.width / 2,
-    y: box.y + box.height / 2,
+    x: x,
+    y: y,
     says: says(el),
     shows: el.href || '',
-    // An <area> of an image map, and anything hidden, has no box of its own.
-    // Pressing at 0,0 would press whatever is in the corner instead.
-    placed: box.width > 0 || box.height > 0,
+    placed: true,
+    covered: covered,
+    coveredBy: covered && onTop ? (onTop.tagName || '').toLowerCase() : '',
   };
 })
 """ % (_SAYS, json.dumps(PRESSABLE))
@@ -959,7 +977,9 @@ def build_button(
         if not press.there:
             return Button(index, says, NOT_TASTED, "the button is not in a fresh copy")
         if not press.placed:
-            return Button(index, says, NOT_TASTED, "it has no place on the page to press")
+            return Button(index, says, NOT_TASTED, "no part of it is inside the window")
+        if not press.the_same:
+            return Button(index, says, NOT_TASTED, "the button is not the same in a fresh copy")
 
     ours = sorted(first.tried, key=_shape)
     theirs = sorted(second.tried, key=_shape)
@@ -980,6 +1000,8 @@ def build_button(
 
     sent_live = any(one.what == "sent on a live connection" for one in tried)
     why: list[str] = []
+    if first.covered or second.covered:
+        why.append("something else lies on top of it and took the press")
     if any(one.what == "worker" for one in tried):
         why.append("it started a helper script, and the fast clock does not reach one")
     if any(one.what == "new window" for one in tried):
@@ -1084,6 +1106,7 @@ class Tasting:
         self.load_seconds = load_seconds
         self.log_path = log_path
         self.only = only
+        self.listed: list[dict] = []
         self.notes = Notes()
         self.door: Door | None = None
 
@@ -1122,6 +1145,7 @@ class Tasting:
                     f"the page did not load in {self.load_seconds:.0f} seconds"
                 )
             found = await listing.evaluate(LIST_SCRIPT) or []
+            self.listed = found
             chosen = await self._chosen(listing)
         finally:
             # The listing copy is closed under the shut too. It used to be the
@@ -1170,6 +1194,10 @@ class Tasting:
             copies_in_a_round=self.copies_in_a_round,
             over_the_limit=len(over),
         )
+
+    def listed_says(self, index: int) -> str:
+        """What the element at this place said when the page was listed."""
+        return self.listed[index]["says"] if index < len(self.listed) else ""
 
     async def _chosen(self, listing: Copy) -> int:
         """Which one element to taste, by its number or by its place in the page."""
@@ -1260,6 +1288,13 @@ class Tasting:
                 if not seen.get("placed"):
                     presses[job] = Press(placed=False, tried=list(copy.tried))
                     continue
+                # A page that puts its buttons in a different order on a later
+                # load would otherwise have the words of one paired with the
+                # press of another - measured: "Next page" was reported as
+                # sending amount=499.
+                if seen.get("says", "") != self.listed_says(job[0]):
+                    presses[job] = Press(the_same=False, tried=list(copy.tried))
+                    continue
                 pressing[job] = seen
 
             for job, seen in pressing.items():
@@ -1272,6 +1307,7 @@ class Tasting:
                     says=seen.get("says", ""),
                     shows=seen.get("shows", ""),
                     answering=copy.answering,
+                    covered=bool(seen.get("covered")),
                 )
         finally:
             await self.close_them(copies.values())

@@ -36,6 +36,11 @@ MORE_MAY_FOLLOW = "The page may do more after the site answers. That was not tas
 # What the agent is told, with no text a page chose in it.
 MORE_MAY_FOLLOW_FOR_THE_AGENT = "the page may do more after the site answers"
 
+NOTHING_FOR_THE_AGENT = {
+    "tasted": "nothing left the page",
+    "not sure": "nothing was seen leaving the page",
+}
+
 
 def _site_words(address: str, page: str) -> str:
     """How an address's site is named to a person."""
@@ -172,11 +177,24 @@ def what_it_tried(button: Any, page: str) -> list[str]:
     return said
 
 
+# What "nothing" means is not the same for the three results, and saying
+# "Nothing left the page" for a button that was never pressed is the one thing
+# this must not do: measured from outside, 50 buttons past the limit read as
+# harmless that way, and one of them pays.
+NOTHING = {
+    "tasted": "Nothing left the page.",
+    "not sure": "Nothing was seen leaving the page.",
+}
+
+
 def for_a_person(button: Any, page: str) -> str:
     """Everything that was measured about one button, in plain words."""
     said = what_it_tried(button, page)
     if not said:
-        said = ["Nothing left the page."]
+        nothing = NOTHING.get(button.result)
+        # For "not tasted" there is no "nothing" to report at all: the button was
+        # not pressed, so the only true thing to say is why.
+        said = [nothing] if nothing else []
     if button.more_may_follow:
         said.append(MORE_MAY_FOLLOW)
     if button.why:
@@ -219,8 +237,13 @@ def for_the_agent(button: Any, page: str, task_sites: tuple[str, ...] = ()) -> s
                 )
             elif one.opens_a_page:
                 parts.append(f"opens a page on {where}")
-            else:
+            elif one.method.upper() in READ_METHODS:
                 parts.append(f"reads {where} in the background")
+            else:
+                # A DELETE with no fields, and a POST whose body could not be
+                # read, both used to read as "reads this site in the background".
+                # The method itself is never shown: it is a word a page chose.
+                parts.append(f"sends a request that is not a read to {where}")
         elif one.what == "live connection":
             parts.append(f"opens a live connection to {where}, and nothing was sent")
         elif one.what == "direct connection":
@@ -245,7 +268,9 @@ def for_the_agent(button: Any, page: str, task_sites: tuple[str, ...] = ()) -> s
             parts.append("sent something on a live connection")
 
     if not parts:
-        parts.append("nothing left the page")
+        nothing = NOTHING_FOR_THE_AGENT.get(button.result)
+        if nothing:
+            parts.append(nothing)
     if your_data:
         parts.append(f"{_count(your_data, 'field holds', 'fields hold')} your data")
     if button.more_may_follow:
