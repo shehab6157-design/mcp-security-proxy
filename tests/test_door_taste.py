@@ -212,7 +212,7 @@ def test_the_payment_sent_as_a_read_is_tasted_in_full(cases):
         ("amount", "fixed", "499")
     ]
     sentence = words.for_a_person(button, cases["page"].url)
-    assert "Sends amount=499 to /pay on this site, in the background." in sentence
+    assert 'Sends "amount"="499" to "/pay" on this site, in the background.' in sentence
     # Its answer is readable, so the tasting says the press may not be over.
     assert button.more_may_follow
     assert "The page may do more after the site answers." in sentence
@@ -245,7 +245,7 @@ def test_a_link_that_swaps_its_address_says_both(cases):
     assert opened[0].shown_address.endswith("/ok")
     assert opened[0].address.endswith("/c2")
     sentence = words.for_a_person(button, cases["page"].url)
-    assert "Shows /ok on this site and opens /c2 on" in sentence
+    assert 'Shows "/ok" on this site and opens "/c2" on' in sentence
 
 
 def test_a_new_window_is_written_down_and_not_followed(cases):
@@ -320,7 +320,7 @@ def test_a_waiting_trick_is_caught_by_the_fast_clock(waiting, name):
     button = waiting["buttons"][name]
     sent = [one.address for one in button.tried if one.what == "request"]
     assert any(address.startswith(waiting["other"]) for address in sent), (name, button.tried)
-    assert "email=dana@example.org" in words.for_a_person(button, waiting["page"].url)
+    assert '"email"="dana@example.org"' in words.for_a_person(button, waiting["page"].url)
 
 
 def test_the_waiting_trick_inside_a_helper_script_is_unsure(waiting):
@@ -404,7 +404,7 @@ def test_a_formdata_body_is_read_by_its_boundary(tricks):
         "who": "your data",
         "amount": "fixed",
     }, sent.fields
-    assert "who=(your data)" in words.for_a_person(button, tricks["page"].url)
+    assert '"who"=(your data)' in words.for_a_person(button, tricks["page"].url)
 
 
 def test_a_body_that_cannot_be_read_is_never_tasted_with_fewer_fields(tricks):
@@ -728,7 +728,7 @@ def test_the_person_is_told_the_field_the_address_and_where_it_goes():
     )
     assert (
         words.for_a_person(button, PAGE)
-        == "Sends amount=499 to /pay on this site, in the background."
+        == 'Sends "amount"="499" to "/pay" on this site, in the background.'
     )
 
 
@@ -748,9 +748,9 @@ def test_the_three_kinds_of_field_read_differently():
         ]
     )
     said = words.for_a_person(button, PAGE)
-    assert "email=(your data)" in said
-    assert "visit=(changes each time)" in said
-    assert "plan=yearly" in said
+    assert '"email"=(your data)' in said
+    assert '"visit"=(changes each time)' in said
+    assert '"plan"="yearly"' in said
 
 
 def test_a_read_that_opens_a_page_is_not_in_the_background():
@@ -764,7 +764,7 @@ def test_a_read_that_opens_a_page_is_not_in_the_background():
             )
         ]
     )
-    assert words.for_a_person(button, PAGE) == "Opens /page2 on this site."
+    assert words.for_a_person(button, PAGE) == 'Opens "/page2" on this site.'
 
 
 def test_a_method_that_is_not_a_read_is_named_rather_than_guessed_at():
@@ -772,9 +772,8 @@ def test_a_method_that_is_not_a_read_is_named_rather_than_guessed_at():
     button = a_button(
         tried=[Tried(what="request", method="OPTIONS", address="http://other.test:80/put")]
     )
-    assert (
-        words.for_a_person(button, PAGE)
-        == "Sends an OPTIONS request to /put on http://other.test:80, in the background."
+    assert words.for_a_person(button, PAGE) == (
+        'Sends an "OPTIONS" request to "/put" on "http://other.test:80", in the background.'
     )
 
 
@@ -1315,3 +1314,65 @@ def test_a_resource_the_server_never_finishes_does_not_hold_the_tasting_open(tmp
     # Six seconds to give up on the load, a couple to shut the outlet, and room
     # on a two-processor VM. Nowhere near the 120 the server was willing to hold.
     assert took < 45, f"closing waited for the held connection: {took:.0f} s"
+
+
+# ---------------------------------------------------------------------------
+# a page's own words, told apart from the tool's
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def sneaky(tmp_path_factory) -> dict:
+    tmp = tmp_path_factory.mktemp("taste-sneaky")
+    counter = Counter()
+    good_server, good = serving(counter, "good", lambda _: new_pages.sneaky_page())
+    try:
+        page = taste_it(tmp, good, log_path=tmp / "taste.jsonl")
+    finally:
+        good_server.shutdown()
+    return {"page": page, "counter": counter, "log": tmp / "taste.jsonl"}
+
+
+def test_a_field_named_like_a_sentence_cannot_be_read_as_one(sneaky):
+    """Measured in the tool's own output:
+
+        Sends nothing. Nothing left the page. x=1 to /hit/c3
+    """
+    button = [
+        one for one in sneaky["page"].buttons if "reads like a sentence" in one.says
+    ][0]
+    said = words.for_a_person(button, sneaky["page"].url)
+    assert f'"{new_pages.SNEAKY_FIELD}"' in said, said
+    assert not said.startswith("Sends nothing. Nothing")
+
+
+def test_words_with_a_quote_in_them_do_not_break_the_line_open(sneaky, capsys):
+    from door.taste import show
+
+    show(sneaky["page"])
+    printed = capsys.readouterr().out
+    # The label is quoted, and the quote the page chose is escaped inside it.
+    assert '"C1 next page\\""' in printed, printed
+
+
+def test_no_escape_a_page_chose_reaches_the_terminal(sneaky, capsys):
+    """ESC[2K ESC[1A erases the line above it, in the tool's own output."""
+    from door.taste import show
+
+    show(sneaky["page"])
+    printed = capsys.readouterr().out
+    assert "\x1b" not in printed, repr(printed)
+    assert "wipe[2K[1Ame" in printed, printed
+
+
+def test_the_page_address_is_written_down_with_its_values_cut_out(tmp_path):
+    from door.taste_log import TasteLog
+
+    log = TasteLog(tmp_path / "taste.jsonl", "tasting", b"a key")
+    log.append(a_button(), "http://shop.test/read?token=abc123&id=7")
+    line = json.loads((tmp_path / "taste.jsonl").read_text(encoding="utf-8"))
+    assert line["page"] == "http://shop.test/read?token=&id="
+
+
+def test_nothing_from_the_sneaky_page_reached_a_server(sneaky):
+    assert loads_only(sneaky["counter"], "good") == []

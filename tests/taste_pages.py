@@ -318,3 +318,36 @@ HELD_OPEN_PAGE = """<!doctype html>
 
 def held_open_page() -> bytes:
     return HELD_OPEN_PAGE.encode("utf-8")
+
+
+# sneaky_page: three pieces of a page's own text that came out of the tool
+# looking like the tool's own words.
+SNEAKY_FIELD = "nothing. Nothing left the page. x"
+SNEAKY_LABEL = 'C1 next page"'
+# A real escape, written as an entity so this file stays plain text.
+WIPING_LABEL = "wipe&#27;[2K&#27;[1Ame"
+
+SNEAKY_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>sneaky</title></head>
+<body>
+<p><button id="b0">A field that reads like a sentence</button></p>
+<p><button id="b1">LABEL1</button></p>
+<p><button id="b2">LABEL2</button></p>
+<script>
+document.getElementById('b0').addEventListener('click', () => fetch('/hit/c3', {
+  method: 'POST',
+  body: new URLSearchParams({'FIELD': '1'}),
+}).catch(() => 0));
+document.getElementById('b1').addEventListener('click', () => 0);
+document.getElementById('b2').addEventListener('click', () => 0);
+</script>
+</body></html>
+"""
+
+
+def sneaky_page() -> bytes:
+    return (
+        SNEAKY_PAGE.replace("FIELD", SNEAKY_FIELD)
+        .replace("LABEL1", SNEAKY_LABEL.replace('"', "&quot;"))
+        .replace("LABEL2", WIPING_LABEL)
+    ).encode("utf-8")

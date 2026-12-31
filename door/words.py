@@ -24,12 +24,59 @@ so the shapes stay in one place and there is no import cycle.
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Any
 
 # Only these two are plainly a read. OPTIONS is the browser asking a site what
 # it may send - a step on the way to sending - so it is named by its method
 # rather than called a read.
 READ_METHODS = ("GET", "HEAD")
+
+# How much of one piece of a page's own text a person is shown, and what says it
+# was cut.
+MOST_CHARACTERS = 60
+WAS_CUT = "..."
+
+# Unicode categories that have no business reaching a terminal or a person's
+# eye: control characters, the format characters (which include the zero-width
+# joiners and the right-to-left overrides that can reorder a line), surrogates,
+# private use, and the unassigned.
+HIDDEN_CATEGORIES = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+
+
+def quoted(text: Any, most: int = MOST_CHARACTERS) -> str:
+    """One piece of a page's own text, as a person may safely be shown it.
+
+    Every page-chosen piece in a person's sentence goes through here - the words
+    on a button, a field name, a fixed value, a path, a host, a method, the
+    question in a dialog box, a downloaded file's name - for three reasons,
+    each of which was measured from outside as a real line of the tool's output:
+
+      a field named 'nothing. Nothing left the page. x' gave the sentence
+          Sends nothing. Nothing left the page. x=1 to /hit/c3
+      so the quotes are what tells the tool's own words from the page's;
+
+      words holding a double quote broke the line open, so a quote inside is
+          escaped;
+
+      words holding ESC[2K ESC[1A reached the terminal raw and erased the line
+          above, so control and format characters are dropped rather than shown.
+
+    A long piece is cut, and says it was cut.
+    """
+    said = str(text)
+    # Any run of whitespace, of any kind, becomes one plain space.
+    said = " ".join(said.split())
+    said = "".join(
+        character
+        for character in said
+        if unicodedata.category(character) not in HIDDEN_CATEGORIES
+    )
+    if len(said) > most:
+        said = said[: most - len(WAS_CUT)] + WAS_CUT
+    said = said.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{said}"'
+
 
 MORE_MAY_FOLLOW = "The page may do more after the site answers. That was not tasted."
 
@@ -43,10 +90,15 @@ NOTHING_FOR_THE_AGENT = {
 
 
 def _site_words(address: str, page: str) -> str:
-    """How an address's site is named to a person."""
+    """How an address's site is named to a person.
+
+    "this site" is the tool's own word for it; any other host is the page's, so
+    it is quoted like every other piece a page chose.
+    """
     if _origin(address) == _origin(page):
         return "this site"
-    return _origin(address) or "somewhere this cannot read"
+    origin = _origin(address)
+    return quoted(origin) if origin else "somewhere this cannot read"
 
 
 def _origin(address: str) -> str:
@@ -78,18 +130,24 @@ def _field_words(field: Any) -> str:
         shown = "(your data)"
     elif field.kind == "changes each time":
         shown = "(changes each time)"
+    elif field.kind == "not compared":
+        shown = "(not compared)"
     else:
-        shown = field.value
-    return f"{field.name}={shown}" if field.name else f"a body of {len(field.value)} bytes"
+        shown = quoted(field.value)
+    if not field.name:
+        return f"a body of {len(field.value)} bytes"
+    return f"{quoted(field.name)}={shown}"
 
 
 def _request_for_a_person(one: Any, page: str) -> str:
-    where = f"{_path(one.address)} on {_site_words(one.address, page)}"
+    where = f"{quoted(_path(one.address))} on {_site_words(one.address, page)}"
 
     if one.shown_address and _origin(one.shown_address) + _path(one.shown_address) != _origin(
         one.address
     ) + _path(one.address):
-        shown = f"{_path(one.shown_address)} on {_site_words(one.shown_address, page)}"
+        shown = (
+            f"{quoted(_path(one.shown_address))} on {_site_words(one.shown_address, page)}"
+        )
         return f"Shows {shown} and opens {where}{_times(one)}."
 
     method = one.method.upper()
@@ -101,7 +159,7 @@ def _request_for_a_person(one: Any, page: str) -> str:
     elif method in READ_METHODS:
         sentence = f"Reads {where}"
     else:
-        sentence = f"Sends {_a_or_an(method)} {method} request to {where}"
+        sentence = f"Sends {_a_or_an(method)} {quoted(method)} request to {where}"
 
     tail = "" if one.opens_a_page else ", in the background"
     return f"{sentence}{tail}{_times(one)}."
@@ -114,14 +172,16 @@ def _other_for_a_person(one: Any, page: str) -> str:
     if one.what == "direct connection":
         return "Opens a direct connection, around every lock. Nothing was sent."
     if one.what == "download":
-        return f"Downloads a file from {where}."
+        named = f" It is called {quoted(one.detail)}." if one.detail else ""
+        return f"Downloads a file from {where}.{named}"
     if one.what == "clipboard":
-        return "Puts text into the clipboard."
+        return f"Puts {quoted(one.detail)} into the clipboard."
     if one.what == "asks":
-        return f"Asks for {one.detail}."
+        return f"Asks for {quoted(one.detail)}."
     if one.what == "question in a box":
-        asked = f" It asked: {one.detail}" if one.detail else ""
-        return f"Asks a question in a {one.kind or 'box'}; the tasting answered yes.{asked}"
+        asked = f" It asked {quoted(one.detail)}." if one.detail else ""
+        box = quoted(one.kind) if one.kind else "box"
+        return f"Asks a question in a {box}; the tasting answered yes.{asked}"
     if one.what == "worker":
         return "Starts a helper script."
     if one.what == "new window":

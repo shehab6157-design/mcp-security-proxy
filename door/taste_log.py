@@ -143,7 +143,9 @@ class TasteLog:
             entry = TasteEntry(
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 agent_id=self.agent_id,
-                page=page,
+                # Cut like every other address: a page can be opened with a
+                # token in its query as easily as anything else can.
+                page=redacted_address(page),
                 button=button.index,
                 result=button.result,
                 more_may_follow=button.more_may_follow,

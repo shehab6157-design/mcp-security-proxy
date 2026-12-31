@@ -1452,7 +1452,9 @@ def show(page: Page) -> None:
     agent's form and logs/taste.jsonl carry no words a page chose.
     """
     labels = {
-        button.index: (f'"{button.says}"' if button.says else f"(button {button.index})")
+        button.index: (
+            words.quoted(button.says) if button.says else f"(button {button.index})"
+        )
         for button in page.buttons
     }
     width = min(max((len(label) for label in labels.values()), default=0), 34)

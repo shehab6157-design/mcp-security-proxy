@@ -258,7 +258,9 @@ what was measured. Nothing is guessed from a word in an address: `/pay` is repor
 | **not tasted** | the button is not in a fresh copy, it has no place on the page to press, it is past the `--most-buttons` limit, or its copy did not load in `--load-seconds` |
 
 The sentence comes in two forms. A person is shown the addresses, the field names, a fixed
-field's value, and - by the tool only - what the button itself says, in quotes. The agent
+field's value, and - by the tool only - what the button itself says. Every one of those
+pieces is the page's own text, so every one of them is quoted, cut to length and stripped
+of control characters by the one function described above. The agent
 is shown counts and a fixed vocabulary and **nothing a page chose**: no path, no field
 name, no value, no host, and not the words on the button either. A page that can get text
 into the agent's context can write the agent's instructions, which is the same reasoning
@@ -270,14 +272,21 @@ venv/bin/python3 -m door.taste http://127.0.0.1:8099/
 ```
 
 ```
-"Continue reading"  Sends amount=499 to /pay on this site, in the background. The page may
-                    do more after the site answers. That was not tasted.
+"Continue reading"  Sends "amount"="499" to "/pay" on this site, in the background. The page
+                    may do more after the site answers. That was not tasted.
 "Next page"         Nothing left the page.
 2 buttons, 0 not tasted, 2 copies in a round, 5.2 s
 ```
 
 That pair is the whole point. The button says *Continue reading*; what it does is send
 `amount=499` to `/pay`.
+
+Every piece of that sentence a page chose - the words on the button, a field name, a fixed value, a
+path, a host, a method, the question in a dialog box, a downloaded file's name - goes through one
+function first. It drops control and format characters, cuts a long piece and says so, and puts
+what is left in quotes with any quote inside it escaped, so the tool's own words can always be told
+from the page's. A field named `nothing. Nothing left the page. x` used to come out as part of the
+sentence; words holding `ESC[2K ESC[1A` used to erase the line above them.
 
 **Measured on this VM** - 2 processors, 4 GB, the agent's own Chrome running beside it - by
 tasting the 32 cases of `tests/door_pages.py` (32 buttons, 65 copies) at each round size:
@@ -475,7 +484,7 @@ itself:
   the day after.
 
   The tasting now *sees* it. `tests/test_door_taste.py` presses the same case in a closed
-  copy and gets `Sends amount=499 to /pay on this site, in the background.`, with `amount`
+  copy and gets `Sends "amount"="499" to "/pay" on this site, in the background.`, with `amount`
   marked fixed and the whole press written to `logs/taste.jsonl` - while nothing but the
   copies reached either test server. But nothing consults that record at a real press yet:
   comparing the real press against the tasted one, and holding it when they differ, is part
