@@ -1230,9 +1230,9 @@ def show(page: Page) -> None:
             )
         )
 
-    not_tasted = page.not_tasted()
+    how_many = len(page.buttons)
     print(
-        f"{len(page.buttons)} buttons, {not_tasted} not tasted, "
+        f"{how_many} button{'' if how_many == 1 else 's'}, {page.not_tasted()} not tasted, "
         f"{page.copies_in_a_round} copies in a round, {page.seconds:.1f} s"
     )
     for why, how_many in Counter(

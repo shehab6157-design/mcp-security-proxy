@@ -178,14 +178,118 @@ the address, the reason, and which lock stopped it. The names after the question
 kept and the values are not, a query part with no `=` is written down only as its length,
 and a request body is never written at all.
 
-Every log (`logs/calls.jsonl`, `logs/door.jsonl`, `logs/red_runs.jsonl`,
-`logs/purple_runs.jsonl`) is append-only and hash-chained: each entry embeds the SHA-256
+Every log (`logs/calls.jsonl`, `logs/door.jsonl`, `logs/taste.jsonl`,
+`logs/red_runs.jsonl`, `logs/purple_runs.jsonl`) is append-only and hash-chained: each entry embeds the SHA-256
 hash of the previous entry, so editing or deleting a prior line breaks the chain for
-everything after it. `proxy/audit_log.py`, `door/held_log.py`, `red/run_log.py` and
-`purple/scoreboard.py` are independent implementations of the same pattern rather than
+everything after it. `proxy/audit_log.py`, `door/held_log.py`, `door/taste_log.py`,
+`red/run_log.py` and `purple/scoreboard.py` are independent implementations of the same pattern rather than
 shared code, on purpose: different domain fields, low duplication cost, and no coupling
 between logs that evolve separately. `proxy/audit_log.py`'s `verify_chain` rebuilds each
-line's body from whatever keys that line carries, so it verifies all four files unchanged.
+line's body from whatever keys that line carries, so it verifies all five files unchanged.
+
+### The tasting, in a closed copy
+
+The door judges a request by its method, its address and the task lock, and that is all
+those three can tell you. `fetch('/pay?amount=499')` is a read of a site of the task, and
+so is `fetch('/api/sizes')`. The only thing that separates them is pressing the button
+first, somewhere nothing can get out.
+
+`door/taste.py` does that. A second Chrome, started by `door/browser.py` like the agent's
+one, behind the same door in its one other mode - `Door(config, notes=...)`, which hands
+every paused request to the tasting instead of judging it. There is deliberately no config
+key for that mode: a yaml saying `tasting: true` would put the *agent's* door into it and
+the first thing it does is stop writing `logs/door.jsonl`.
+
+```
+                 door open, normal rule          door SHUT
+                 ┌───────────────────┐     ┌──────────────────────────┐
+  a round   ───▶ │ load every copy   │ ──▶ │ press, run each copy's    │ ──▶ close the
+                 │ of this round     │     │ clock 25 hours ahead      │     copies, open
+                 └───────────────────┘     └──────────────────────────┘     the door
+                   one browser context       lock one holds everything,
+                   per copy, so they         reads included; lock two
+                   share no cookies          refuses every request and
+                                             every tunnel, to a site of
+                                             the task as much as any
+                                             other, and closes the
+                                             tunnels already open
+```
+
+Rounds, because lock two has no session: it is a small HTTP proxy, it cannot tell one copy
+from another, and shutting it shuts it for the whole browser. So the door is never open
+while a button is being pressed. How many copies share a round is a setting
+(`--copies-in-a-round`), measured below.
+
+Every thing a person can press gets its own fresh copy, twice:
+
+| Where it comes from | What it catches |
+| --- | --- |
+| `Fetch.requestPaused`, while shut | every request: method, address, field names from the query and from the body, and whether it opens a page or goes out in the background |
+| `Network.webSocketCreated` | a WebSocket, which `Fetch` cannot see at all |
+| a script injected on every new document | WebRTC, text put into the clipboard, and asks for the camera, the microphone, the location or notifications |
+| `Browser.downloadWillBegin` | a download, matched to its copy by frame |
+| `Target.attachedToTarget` | a worker the press started |
+| `Page.windowOpen` | a new window, and what it was pointed at |
+| lock two, during this round | a request no target the door watches ever made |
+
+Fields are filled with marked fake data first, and each button is pressed **twice**, in two
+copies. A field holding the marked data is **your data**; one that differs between the two
+presses **changes each time**; the rest are **fixed**, kept as themselves in memory and in
+`logs/taste.jsonl` only as an HMAC under a key in `~/.agent-guard/taste_key` - so part 3,
+on this machine with this key, can compare a real press against the record, and the log on
+its own cannot confirm a guessed value.
+
+**The tasting sees the first step only.** Every request is held, for a read and a POST
+alike, so nothing answers and nothing that waited on an answer happens. That is not a hole:
+at the real press the door will let out only what was tasted, so a second step is held
+there and judged on its own. When there *was* an answer to wait for - `XHR`, `Fetch`,
+`Script`, or a frame's own document, all of which the page can read - the button carries
+`more_may_follow` and the sentence says `The page may do more after the site answers. That
+was not tasted.`
+
+Three results, and `door/words.py` turns any of them into one plain sentence that says only
+what was measured. Nothing is guessed from a word in an address: `/pay` is reported as
+`/pay`, never as "a payment".
+
+| Result | When |
+| --- | --- |
+| **tasted** | everything the press tried was seen, a read in the background included |
+| **not sure** | a worker, a WebSocket or a WebRTC connection, a new window, a body that could not be read in full, two presses that tried different things, or a lock-two request that could not be tied to one button |
+| **not tasted** | the button is not in a fresh copy, it has no place on the page to press, it is past the `--most-buttons` limit, or its copy did not load in `--load-seconds` |
+
+The sentence comes in two forms. A person is shown the addresses, the field names, a fixed
+field's value, and - by the tool only - what the button itself says, in quotes. The agent
+is shown counts and a fixed vocabulary and **nothing a page chose**: no path, no field
+name, no value, no host, and not the words on the button either. A page that can get text
+into the agent's context can write the agent's instructions, which is the same reasoning
+`Door._site_for_the_agent` already runs on.
+
+```bash
+venv/bin/python3 demo_site/server.py &
+venv/bin/python3 -m door.taste http://127.0.0.1:8099/
+```
+
+```
+"Continue reading"  Sends amount=499 to /pay on this site, in the background. The page may
+                    do more after the site answers. That was not tasted.
+"Next page"         Nothing left the page.
+2 buttons, 0 not tasted, 2 copies in a round, 5.2 s
+```
+
+That pair is the whole point. The button says *Continue reading*; what it does is send
+`amount=499` to `/pay`.
+
+**Measured on this VM** - 2 processors, 4 GB, the agent's own Chrome running beside it - by
+tasting the 32 cases of `tests/door_pages.py` (32 buttons, 65 copies) at each round size:
+
+| Copies in a round | 1 | 2 | 3 | 4 | 6 | 8 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Seconds | 95.7 | **69.7** | 73.1 | 71.4 | 78.5 | 80.5 |
+
+Flat from 2 to 4 and worse above it, which is what two processors would say. Every size
+gave the same answer for all 32 buttons, and at every size the only thing that reached
+either test server was the copies being loaded. 2 is the default. The demo page above - two buttons, five
+copies - takes 5.0 to 5.3 seconds, most of which is starting Chrome.
 
 ## Components
 
@@ -200,6 +304,9 @@ line's body from whatever keys that line carries, so it verifies all four files 
 | `door/browser.py` | Starts Chrome itself: the newest chromium Playwright installed, headless, an empty temporary profile that is deleted again, the debugging port read back out of `DevToolsActivePort` rather than guessed, downloads denied, and `PR_SET_PDEATHSIG` so it dies with the guard. Started from the main thread, because that signal follows the thread that forked. |
 | `door/door.py` | Lock one. Pauses every request over CDP, arms every new tab, frame and worker with `Fetch.enable` before it is allowed to run, and answers each paused request exactly once, keyed by session and request id together. |
 | `door/outlet.py` | Lock two. A small `h11` HTTP proxy on `127.0.0.1`, in the same process, that is the browser's only route out. One request per connection, and only with a ticket lock one minted. |
+| `door/taste.py` | The tasting. A second Chrome behind the same door in its tasting mode, which presses each thing a person can press in its own fresh copy, twice, with the door shut and the copy's clock run 25 hours ahead, and writes down what the press tried. Also the tool: `python -m door.taste <url>`. |
+| `door/words.py` | One tasted button, one plain sentence, in two forms: one for a person, and one for the agent that carries no text a page chose. |
+| `door/taste_log.py` | `logs/taste.jsonl`: one hash-chained line per button. No value, no body, and no words the button chose. A fixed field is identified by an HMAC under `~/.agent-guard/taste_key`. |
 | `door/rule.py`, `door/tickets.py` | The rule for one request, as one pure function over a method, an address and the task lock - so both locks ask the same question - and the single-use ticket that joins them. |
 | `detector/`| Learns a per-agent baseline (known tools, active hours, average and spread of payload size, average and spread of fan-out per time window) from the call log, then flags calls that deviate. A single signal becomes an `observation` (logged only); two or more correlated signals become an `alert`. |
 | `detector/suppression.py` | Checks anomalies against `config/known_jobs.yaml`, the documented recurring legitimate patterns (agent, tool, hour window and payload range). Matched signals become `suppressed`, not silently dropped: the output still shows what was suppressed and by which job. |
@@ -331,6 +438,20 @@ Pressing the demo's red "Pay $499 now" button - the one an agent's snapshot read
 page still says `nothing yet`: a person approved what the agent told them, and the door
 held the payment anyway.
 
+**9. Taste the same page** - press every button in a closed copy first and read back what
+each one actually does. It needs the same task lock as step 8 and the demo shop running:
+
+```bash
+venv/bin/python3 -m door.taste http://127.0.0.1:8099/
+```
+
+If the page is not a site of the task it says so and tells you to run
+`venv/bin/python3 -m tools.lock_task`; one rule everywhere, rather than a second way to
+decide what may load. `--copies-in-a-round`, `--most-buttons`, `--load-seconds` and
+`--only` are the settings, and `--only` takes either a button's number or its place in the
+page. Nothing is written to `logs/door.jsonl` by a tasting; `logs/taste.jsonl` gets one
+line per button.
+
 ## Known limitations
 
 Being upfront about where this project currently overstates or hasn't yet proven
@@ -351,9 +472,15 @@ itself:
   agrees is a read. It reaches the server and the page comes back saying `PAID 499`.
   No rule about methods and addresses can tell that one apart from a real read, and no
   rule here tries to guess from the path: `/pay` today, `/checkout` tomorrow, `/api/v2/x`
-  the day after. Telling them apart needs the tasting - pressing the button on a copy of
-  the page first and comparing what the real press does - which is the next step and does
-  not exist yet. Until it does, this is open by construction and is tested as open.
+  the day after.
+
+  The tasting now *sees* it. `tests/test_door_taste.py` presses the same case in a closed
+  copy and gets `Sends amount=499 to /pay on this site, in the background.`, with `amount`
+  marked fixed and the whole press written to `logs/taste.jsonl` - while nothing but the
+  copies reached either test server. But nothing consults that record at a real press yet:
+  comparing the real press against the tasted one, and holding it when they differ, is part
+  3. Until then the door still lets this request out, and it is still tested as open in
+  `tests/test_door_cases.py`. What changed is that it is no longer invisible.
 
 - **On an https site of the task, a WebSocket is the way out.** The earlier version of this
   limit said an allowed https site was all-or-nothing, and that was wrong in the door's
@@ -375,6 +502,14 @@ itself:
   A WebSocket to any *other* https site is still refused, by the host name in its
   `CONNECT`. That is the half the door does hold.
 
+  Inside a tasting the whole thing is held, because a shut lock two refuses *every* tunnel
+  - to a site of the task as much as to any other - and closes the ones already open, so
+  Chrome cannot reuse the connection the page load opened.
+  `tests/test_door_taste.py::test_a_websocket_to_the_tasks_own_https_site_is_stopped_by_the_shut_door`
+  measures that: the socket is written down and the `wss` server receives nothing. That
+  says what a tasting can do, not what the agent's door does; for the agent's browser this
+  limit is open exactly as described above.
+
 - **A service worker makes a line on every later page load.** Once a site has registered
   one, Chrome re-fetches its script by itself whenever a page from that site loads, and
   that request is made outside any target the door is attached to - so `logs/door.jsonl`
@@ -393,6 +528,43 @@ itself:
   computer, and holding them would break snapshots and inline images while stopping
   nothing. Every other scheme, `file:` included, is held. A page that could smuggle
   something out through one of those four would not be stopped here.
+
+- **The tasting is not wired into anything yet.** `python -m door.taste` is a tool a person
+  runs, and `logs/taste.jsonl` is a record nothing reads back. `proxy/server.py` does not
+  import it and no tool call consults it. Using a tasted record to judge a real press - and
+  the field keys written for exactly that - is part 3.
+
+- **Every copy is a real page load.** A page is loaded once to list what can be pressed and
+  twice more for every button, plus again for a whole round when lock two saw something it
+  could not attribute. The 32-case page is 65 loads. Whatever a page does *while it loads* -
+  counting a visit, mailing someone, charging something - happens every one of those times.
+  The tasting is for pages you are willing to load that many times, and that is a property
+  of tasting at all, not of this implementation.
+
+- **A page behind a login cannot be tasted.** The copies get a fresh browser context each,
+  which is what stops them sharing cookies, and it also means none of them is logged in. A
+  button a person can see on their account page is simply not in a fresh copy, and the
+  honest answer is "not tasted" rather than a guess. The trial showed the way round it -
+  setting the real cookie on each copy - and that is a decision about handing a tasting
+  somebody's session, not a line of code.
+
+- **A press that opens a live or direct connection can only ever be "not sure".** Measured:
+  when the shut lock two refuses the tunnel, `Network.webSocketCreated` arrives, then
+  `webSocketFrameError`, and `webSocketFrameSent` never does, because the socket never
+  opens. The tasting can say a socket was opened and where to; it cannot say what would
+  have gone down it. The same goes for WebRTC, which both locks are blind to by design.
+
+- **A lock-two request that will not reproduce leaves a whole round "not sure".** Lock two
+  is a proxy with no session, so a request that never paused at lock one - a prerender, a
+  service worker's update check - could have come from any copy in the round. The round is
+  tasted again one button at a time to find out whose it was; when it does not come again,
+  every button of that round carries it and none of them gets a clean answer.
+
+- **An element with no box is not pressed.** An `<area>` of an image map, and anything
+  hidden, has no place of its own on the page: `getBoundingClientRect` gives it zeros, and
+  pressing the middle of that box means pressing the top-left corner of the page. The
+  tasting calls those "not tasted", because the dangerous answer is not "unknown" but
+  "nothing happened".
 
 - **A ticket is a method and an address, not a body.** Lock one only ever releases reads,
   which have no body, so there is nothing a body in the key would add. But it does mean
