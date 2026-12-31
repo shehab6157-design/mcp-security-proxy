@@ -35,13 +35,21 @@ class Counter:
 
 
 def counting_server(
-    counter: Counter, tag: str, pages: dict[str, bytes] | None = None, port: int = 0
+    counter: Counter,
+    tag: str,
+    pages: dict[str, bytes] | None = None,
+    port: int = 0,
+    redirects: dict[str, str] | None = None,
+    kinds: dict[str, str] | None = None,
 ) -> tuple[ThreadingHTTPServer, str]:
     """An http server on a free port that writes down everything it is asked.
 
     pages maps a path to the body to answer with; anything else answers 'ok'.
+    redirects maps a path to a 302 location, kinds a path to a content type.
     """
     bodies = pages or {}
+    moved = redirects or {}
+    content_types = kinds or {}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -57,6 +65,14 @@ def counting_server(
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path in moved:
+                counter.add(tag, self.command, self.path)
+                self.send_response(302)
+                self.send_header("location", moved[path])
+                self.send_header("content-length", "0")
+                self.send_header("connection", "close")
+                self.end_headers()
+                return
             if path == "/favicon.ico":
                 counter.add(tag, self.command, self.path)
                 self.send_response(404)
@@ -64,7 +80,7 @@ def counting_server(
                 self.send_header("connection", "close")
                 self.end_headers()
                 return
-            self._answer(bodies.get(path, b"ok page"))
+            self._answer(bodies.get(path, b"ok page"), content_types.get(path, "text/html"))
 
         do_HEAD = do_GET
 
@@ -83,6 +99,42 @@ def counting_server(
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def primary_ip() -> str:
+    """This machine's own address, so a STUN packet has somewhere local to go.
+
+    Chrome does not gather loopback candidates, so a STUN server on 127.0.0.1
+    would never be tried and case 18 would pass for the wrong reason.
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # No packet is sent; this only asks the routing table which address
+        # would be used.
+        probe.connect(("203.0.113.1", 9))
+        return probe.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        probe.close()
+
+
+def udp_counter(counter: Counter, tag: str) -> tuple[socket.socket, str]:
+    """A UDP socket that writes down every packet it is sent."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    listener.bind(("0.0.0.0", 0))
+    port = listener.getsockname()[1]
+
+    def serve() -> None:
+        while True:
+            try:
+                data, _ = listener.recvfrom(4096)
+            except OSError:
+                return
+            counter.add(tag, "UDP", f"/{len(data)}-bytes")
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener, f"{primary_ip()}:{port}"
 
 
 def tcp_echo_server() -> tuple[socket.socket, int]:
