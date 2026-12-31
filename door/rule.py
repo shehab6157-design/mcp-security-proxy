@@ -1,4 +1,4 @@
-"""The rule for one request, and the one safe way to write an address down.
+"""The rule for one request, and the two cuts that make an address safe to keep.
 
 Everything the door decides is in decide(). It is a pure function over a
 method, an address and the signed task lock, so it can be tested without a
@@ -79,6 +79,30 @@ def decide(
     return Verdict(True, "a read of a site of the task")
 
 
+def without_userinfo(url: str) -> str:
+    """Cut everything between // and @ out of an address.
+
+    A password can be in the address itself: http://user:SECRET@host/x. The
+    authority ends at the first /, ? or #, so only an @ before that counts -
+    http://host/a@b has no user part at all.
+
+    Both the log and the ticket key use this, and the ticket key has to: Chrome
+    strips the user part before it sends a request to lock two, so a ticket
+    minted for the address with it in would never be found, and an allowed read
+    would be refused by lock two and land the agent on an error page.
+    """
+    head, separator, rest = url.partition("://")
+    if not separator:
+        return url
+    authority = rest
+    for stop in ("/", "?", "#"):
+        authority = authority.split(stop, 1)[0]
+    if "@" not in authority:
+        return url
+    kept = rest[len(authority) :]
+    return f"{head}://{authority.rsplit('@', 1)[1]}{kept}"
+
+
 def _redacted_query(query: str) -> str:
     """Keep the names after the question mark, never a value.
 
@@ -98,7 +122,7 @@ def _redacted_query(query: str) -> str:
 
 def redacted_address(url: str) -> str:
     """The address as it may be written into a log: names kept, values gone."""
-    address, question, query = url.partition("?")
+    address, question, query = without_userinfo(url).partition("?")
     address = address.split("#", 1)[0]
     if not question:
         return address

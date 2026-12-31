@@ -53,6 +53,18 @@ def test_the_fragment_is_not_part_of_the_key():
     assert tickets.spend("GET", "http://x/p")
 
 
+def test_the_user_part_is_not_part_of_the_key():
+    """Chrome strips it before lock two, so the key must strip it too.
+
+    Without this, lock one releases http://user:pw@site/ok, Chrome asks lock
+    two for http://site/ok, no ticket matches, and an allowed read lands the
+    agent on a Chrome error page.
+    """
+    tickets = Tickets()
+    tickets.mint("GET", "http://user:pw@x/p")
+    assert tickets.spend("GET", "http://x/p")
+
+
 def test_two_releases_of_the_same_address_are_two_tickets():
     tickets = Tickets()
     tickets.mint("GET", "http://x/p")

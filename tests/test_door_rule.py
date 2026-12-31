@@ -5,7 +5,7 @@ Grouped so each group says what it is defending:
   the rule        what may leave the browser, one request at a time
   schemes         only four non-web schemes pass, file: is not one of them
   the lock        a missing, changed or expired task lock holds everything
-  addresses       query names are kept, values never are
+  addresses       the user part is cut, query names are kept, values never are
   the chain       logs/door.jsonl verifies with proxy/audit_log.py's verifier
   flooding        a page cannot fill the log or the agent's answer
 
@@ -163,6 +163,23 @@ def test_query_names_are_kept_and_values_are_not():
 def test_a_query_part_with_no_equals_becomes_its_length():
     assert rule.redacted_address("http://h/p?deadbeef") == "http://h/p?<8>"
     assert rule.redacted_address("http://h/p?a=1&c0ffee&b=2") == "http://h/p?a=&<6>&b="
+
+
+def test_a_password_in_the_address_is_cut_out():
+    assert rule.without_userinfo("http://user:SECRET@other.example/x") == "http://other.example/x"
+    assert rule.redacted_address("http://user:SECRET@other.example/x?t=1") == (
+        "http://other.example/x?t="
+    )
+
+
+def test_an_at_sign_after_the_host_is_not_a_user_part():
+    # The authority ends at the first slash, so this @ is in the path.
+    assert rule.without_userinfo("http://host/a@b") == "http://host/a@b"
+    assert rule.redacted_address("http://host/a@b") == "http://host/a@b"
+
+
+def test_an_address_with_no_scheme_separator_is_left_alone():
+    assert rule.without_userinfo("about:blank") == "about:blank"
 
 
 def test_an_address_with_no_query_is_unchanged():

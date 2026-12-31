@@ -21,15 +21,18 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
+from door.rule import without_userinfo
+
 TICKET_SECONDS = 10.0
 
 
 def request_key(method: str, address: str) -> tuple[str, str]:
     """What both locks agree a request is: its method and its address.
 
-    The fragment is dropped because the browser never sends one.
+    The fragment is dropped because the browser never sends one, and the user
+    part because Chrome drops that before lock two ever sees the request.
     """
-    return method.upper(), address.split("#", 1)[0]
+    return method.upper(), without_userinfo(address.split("#", 1)[0])
 
 
 class Tickets:
