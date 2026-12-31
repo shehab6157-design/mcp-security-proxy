@@ -17,6 +17,12 @@ instead of landing on a Chrome error page; everything else is refused outright.
 
 Lock one is only half the door. What it releases, it mints a ticket for, and
 lock two in door/outlet.py spends that ticket. See door/tickets.py for why.
+
+There is one other mode, and it is deliberately not reachable from a config
+file: Door(config, notes=...) hands every paused request to a tasting instead
+of judging it, and writes no held log. A yaml key for that would let a config
+put the AGENT'S door into it and quietly stop logs/door.jsonl being written, so
+door/taste.py passes it in code and nothing else ever does.
 """
 
 from __future__ import annotations
@@ -85,7 +91,10 @@ def held_summary(held: list[Held]) -> str:
 
 
 class Door:
-    def __init__(self, config: dict[str, Any]):
+    def __init__(self, config: dict[str, Any], *, notes: Any = None):
+        # The tasting's recorder, or None. Passed in code by door/taste.py and
+        # by nothing else: see the note at the top of this file.
+        self.notes = notes
         browser_config = config.get("browser") or {}
         self.agent_id = config.get("agent_id", "unknown-agent")
         self.task_path = config.get("task_path", TASK_LOCK_PATH)
@@ -110,7 +119,13 @@ class Door:
             self.die_with_guard = True
             self.hold_seconds = 0.0
 
-        self.held_log = HeldLog(config.get("door_log_path", "logs/door.jsonl"), self.agent_id)
+        # A tasting writes one line per button to logs/taste.jsonl instead. Its
+        # held requests are the measurement, and there are hundreds per page.
+        self.held_log = (
+            None
+            if notes is not None
+            else HeldLog(config.get("door_log_path", "logs/door.jsonl"), self.agent_id)
+        )
         self.tickets = Tickets()
         # The last HELD_KEPT of them, and how many there have been in all.
         self.held: list[Held] = []
@@ -143,14 +158,28 @@ class Door:
             raise RuntimeError("the door is not open")
         return self.browser.cdp_address
 
+    async def command(
+        self, method: str, params: dict[str, Any] | None = None, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """One CDP command on this door's browser.
+
+        The tasting drives its copies through this - making contexts, pressing,
+        running the clock - rather than opening a second connection to the same
+        browser, which would see the targets at a different moment than lock one
+        does.
+        """
+        return await self._send(method, params, session_id)
+
     def start_call(self) -> None:
         self._call_held = []
-        self.held_log.start_call()
+        if self.held_log is not None:
+            self.held_log.start_call()
 
     def end_call(self) -> list[Held]:
         held = self._call_held or []
         self._call_held = None
-        self.held_log.end_call()
+        if self.held_log is not None:
+            self.held_log.end_call()
         return held
 
     def read_lock(self) -> tuple[TaskLock | None, str | None]:
@@ -274,6 +303,8 @@ class Door:
         task.add_done_callback(self._tasks.discard)
 
     def _on_event(self, message: dict[str, Any]) -> None:
+        if self.notes is not None:
+            self.notes.event(message)
         method = message.get("method")
         if method == "Target.attachedToTarget":
             self._spawn(self._arm(message["params"]))
@@ -327,6 +358,11 @@ class Door:
             except CdpError as exc:
                 log.debug("setDownloadBehavior: %s", exc)
 
+        if self.notes is not None:
+            # Before runIfWaitingForDebugger, for the same reason Fetch.enable
+            # is: a copy that starts running first loses the first thing it did.
+            await self.notes.arm(session, info)
+
         # Armed, so it may run. A target still waiting here would hang forever.
         if params.get("waitingForDebugger"):
             try:
@@ -349,10 +385,19 @@ class Door:
         method = request.get("method", "GET")
         url = request.get("url", "")
 
-        lock, lock_error = self.read_lock()
-        verdict = rule.decide(method, url, lock, lock_error)
-
         try:
+            if self.notes is not None and self.notes.shut:
+                # Nothing is judged and nothing leaves. The press is what is
+                # being measured, so the request goes to the notes whole - body
+                # and all, which is why the notes hold it in memory and no log
+                # is ever shown it.
+                await self.notes.request(session, params)
+                await self._refuse_one(session, request_id, params)
+                return
+
+            lock, lock_error = self.read_lock()
+            verdict = rule.decide(method, url, lock, lock_error)
+
             if verdict.allow:
                 self.tickets.mint(method, url)
                 await self._send("Fetch.continueRequest", {"requestId": request_id}, session)
@@ -361,22 +406,29 @@ class Door:
             self._record(method, url, verdict.reason, "one")
             if self.hold_seconds:
                 await asyncio.sleep(self.hold_seconds)
-
-            if params.get("resourceType") == "Document":
-                # Nothing gets out, and the agent keeps the page it was on.
-                await self._send(
-                    "Fetch.fulfillRequest",
-                    {"requestId": request_id, "responseCode": 204, "responseHeaders": []},
-                    session,
-                )
-            else:
-                await self._send(
-                    "Fetch.failRequest",
-                    {"requestId": request_id, "errorReason": "BlockedByClient"},
-                    session,
-                )
+            await self._refuse_one(session, request_id, params)
         except CdpError as exc:
             log.debug("answering %s %s: %s", method, url, exc)
+
+    async def _refuse_one(self, session: str, request_id: str, params: dict[str, Any]) -> None:
+        """The one answer a held request gets, whichever lock held it.
+
+        A page load is answered with an empty 204 rather than a refusal, so
+        whoever is driving - the agent, or a tasting copy - stays on the page it
+        was on instead of landing on a Chrome error page.
+        """
+        if params.get("resourceType") == "Document":
+            await self._send(
+                "Fetch.fulfillRequest",
+                {"requestId": request_id, "responseCode": 204, "responseHeaders": []},
+                session,
+            )
+        else:
+            await self._send(
+                "Fetch.failRequest",
+                {"requestId": request_id, "errorReason": "BlockedByClient"},
+                session,
+            )
 
     # -- writing held requests down --------------------------------------------
 
@@ -409,6 +461,9 @@ class Door:
         Also the callback lock two is given, which is why which_lock defaults
         to "two": the outlet knows the site already and nothing else.
         """
+        if self.notes is not None:
+            self.notes.held(method, url, site, reason, which_lock)
+            return
         one = Held(method=method, site=self._site_for_the_agent(site), reason=reason)
         self.held.append(one)
         self.held_count += 1

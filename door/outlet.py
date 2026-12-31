@@ -20,6 +20,11 @@ The rules are short:
 HTTP is read with h11 and never parsed by hand. Every connection carries one
 request and is then closed: a kept-alive connection would let a second request
 ride in behind the first one's ticket.
+
+shut() is the tasting's. While the door is shut nothing leaves at all - not a
+read, not a site of the task, not a request holding a ticket - and the tunnels
+that are already open are closed, because Chrome reuses the connection a page
+load opened and a second request inside it would never be seen here again.
 """
 
 from __future__ import annotations
@@ -76,12 +81,30 @@ class Outlet:
         self.on_held = on_held
         self.host = host
         self.port: int | None = None
+        self.is_shut = False
         self._server: asyncio.AbstractServer | None = None
+        # Both ends of every tunnel that is piping right now, so shut() can
+        # close them. A tunnel removes itself when it ends.
+        self._tunnels: set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = set()
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._handle, self.host, 0)
         self.port = self._server.sockets[0].getsockname()[1]
         return self.port
+
+    def shut(self) -> None:
+        """Let nothing out at all, and end what is already going out."""
+        self.is_shut = True
+        for one, other in list(self._tunnels):
+            for writer in (one, other):
+                try:
+                    writer.close()
+                except (ConnectionError, OSError, RuntimeError):
+                    pass
+        self._tunnels.clear()
+
+    def unshut(self) -> None:
+        self.is_shut = False
 
     def stop(self) -> None:
         """Close the listening socket now, without waiting for the loop.
@@ -108,6 +131,12 @@ class Outlet:
                 return
             method = request.method.decode("ascii")
             target = request.target.decode("ascii", "replace")
+
+            if self.is_shut:
+                site = self._site_of_a_tunnel(target) if method == "CONNECT" else target
+                self._held(method, site, "the tasting door is shut")
+                await self._refuse(connection, writer)
+                return
 
             if method == "CONNECT":
                 await self._tunnel(connection, reader, writer, target)
@@ -156,11 +185,18 @@ class Outlet:
 
     # -- https ------------------------------------------------------------
 
+    def _where_a_tunnel_goes(self, target: str) -> tuple[str, int]:
+        host, _, port_text = target.rpartition(":")
+        return host, int(port_text) if port_text.isdigit() else DEFAULT_PORTS["https"]
+
+    def _site_of_a_tunnel(self, target: str) -> str:
+        host, port = self._where_a_tunnel_goes(target)
+        return f"https://{host.lower()}:{port}"
+
     async def _tunnel(self, connection, reader, writer, target: str) -> None:
         """A CONNECT tunnel, judged by host and port because that is all there is."""
-        host, _, port_text = target.rpartition(":")
-        port = int(port_text) if port_text.isdigit() else DEFAULT_PORTS["https"]
-        site = f"https://{host.lower()}:{port}"
+        host, port = self._where_a_tunnel_goes(target)
+        site = self._site_of_a_tunnel(target)
 
         if port == APPROVAL_PORT:
             self.on_held("CONNECT", site, site, f"the approval page port {APPROVAL_PORT}")
@@ -197,11 +233,16 @@ class Outlet:
             upstream_writer.write(trailing)
             await upstream_writer.drain()
 
-        await asyncio.gather(
-            self._pipe(reader, upstream_writer),
-            self._pipe(upstream_reader, writer),
-            return_exceptions=True,
-        )
+        both_ends = (writer, upstream_writer)
+        self._tunnels.add(both_ends)
+        try:
+            await asyncio.gather(
+                self._pipe(reader, upstream_writer),
+                self._pipe(upstream_reader, writer),
+                return_exceptions=True,
+            )
+        finally:
+            self._tunnels.discard(both_ends)
         upstream_writer.close()
 
     async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
