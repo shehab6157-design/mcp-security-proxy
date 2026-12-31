@@ -6,6 +6,7 @@ Grouped so each group says what it is defending:
   lock two      what lock one never released does not leave this computer
   tunnels       https is judged by host and port, because that is all there is
   both locks    a real Chrome, a real page, and what the servers really got
+  arming        a target lock one cannot watch is not allowed to run
 
 Async work is wrapped in anyio.run inside a plain test rather than relying on a
 pytest async plugin, the same way tests/test_gate.py does it.
@@ -20,7 +21,7 @@ import anyio
 import httpx2 as httpx
 import pytest
 
-from door.door import Door, door_for, held_summary
+from door.door import CdpError, Door, door_for, held_summary
 from door.outlet import Held, Outlet
 from door.tickets import Tickets
 from proxy.audit_log import verify_chain
@@ -340,3 +341,51 @@ async def _navigate(door, url: str) -> None:
             await send("Target.attachToTarget", {"targetId": page["targetId"], "flatten": True})
         )["sessionId"]
         await send("Page.navigate", {"url": url}, session)
+
+
+# ---------------------------------------------------------------------------
+# arming a target
+# ---------------------------------------------------------------------------
+
+
+def _arm_with_a_broken_fetch(lab, kind: str) -> tuple[list[str], list]:
+    """Run Door._arm against a Chrome that refuses Fetch.enable."""
+    live_task(lab, ["http://127.0.0.1:1"])
+    door = Door(door_config(lab))
+    sent: list[str] = []
+
+    async def pretend_to_send(method, params=None, session_id=None):
+        sent.append(method)
+        if method == "Fetch.enable":
+            raise CdpError("'Fetch.enable' wasn't found")
+        return {}
+
+    door._send = pretend_to_send
+
+    async def scenario():
+        await door._arm(
+            {
+                "sessionId": "s1",
+                "waitingForDebugger": True,
+                "targetInfo": {"type": kind, "url": "http://other.example/x"},
+            }
+        )
+
+    anyio.run(scenario)
+    return sent, door.held
+
+
+def test_a_target_lock_one_cannot_watch_is_never_released(lab):
+    """Better a hung tab than a tab making requests nobody pauses."""
+    sent, held = _arm_with_a_broken_fetch(lab, "iframe")
+    assert "Runtime.runIfWaitingForDebugger" not in sent
+    assert [one.reason for one in held] == [
+        "lock one cannot watch this iframe, so it was left paused"
+    ]
+
+
+def test_a_worker_that_refuses_fetch_is_still_released(lab):
+    """Only workers refuse it, and their requests pause through their page."""
+    sent, held = _arm_with_a_broken_fetch(lab, "worker")
+    assert "Runtime.runIfWaitingForDebugger" in sent
+    assert held == []

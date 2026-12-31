@@ -241,40 +241,58 @@ class Door:
             self._spawn(self._answer(message.get("sessionId", ""), message["params"]))
 
     async def _arm(self, params: dict[str, Any]) -> None:
-        """Pause this target's requests before letting it run."""
+        """Pause this target's requests before letting it run.
+
+        A target that lock one could not arm is not released. It stays waiting
+        for a debugger that is never going to answer, which costs the agent a
+        hung tab - and is the right trade, because a released target that Fetch
+        cannot see is a tab making requests lock one will never pause.
+
+        The one exception is a worker. Only workers refuse Fetch.enable
+        ('Fetch.enable' wasn't found), and a worker's requests pause through the
+        page that started it, so letting one run watches nothing less.
+        """
         session = params["sessionId"]
         info = params.get("targetInfo") or {}
+        kind = info.get("type", "unknown")
+
         try:
-            try:
-                await self._send("Fetch.enable", FETCH_EVERYTHING, session)
-                if info.get("type") == "page":
-                    self._first_tab.set()
-            except CdpError as exc:
-                # A worker target can refuse Fetch. Lock two still covers it.
-                log.debug("Fetch.enable on a %s target: %s", info.get("type"), exc)
+            await self._send("Fetch.enable", FETCH_EVERYTHING, session)
+            if kind == "page":
+                self._first_tab.set()
+        except CdpError as exc:
+            if kind != "worker":
+                log.warning("a %s target was left paused: %s", kind, exc)
+                self._record(
+                    "-",
+                    info.get("url", ""),
+                    f"lock one cannot watch this {kind}, so it was left paused",
+                    "one",
+                )
+                return
+            log.debug("Fetch.enable on a worker target: %s", exc)
 
-            try:
-                await self._send("Target.setAutoAttach", AUTO_ATTACH, session)
-            except CdpError as exc:
-                log.debug("Target.setAutoAttach on a %s target: %s", info.get("type"), exc)
+        try:
+            await self._send("Target.setAutoAttach", AUTO_ATTACH, session)
+        except CdpError as exc:
+            log.debug("Target.setAutoAttach on a %s target: %s", kind, exc)
 
-            context = info.get("browserContextId")
-            if context:
-                try:
-                    await self._send(
-                        "Browser.setDownloadBehavior",
-                        {"behavior": "deny", "browserContextId": context, "eventsEnabled": True},
-                    )
-                except CdpError as exc:
-                    log.debug("setDownloadBehavior: %s", exc)
-        finally:
-            # Whatever went wrong above, the target must be allowed to run, or
-            # it hangs forever with the agent waiting on it.
-            if params.get("waitingForDebugger"):
-                try:
-                    await self._send("Runtime.runIfWaitingForDebugger", {}, session)
-                except CdpError as exc:
-                    log.debug("runIfWaitingForDebugger: %s", exc)
+        context = info.get("browserContextId")
+        if context:
+            try:
+                await self._send(
+                    "Browser.setDownloadBehavior",
+                    {"behavior": "deny", "browserContextId": context, "eventsEnabled": True},
+                )
+            except CdpError as exc:
+                log.debug("setDownloadBehavior: %s", exc)
+
+        # Armed, so it may run. A target still waiting here would hang forever.
+        if params.get("waitingForDebugger"):
+            try:
+                await self._send("Runtime.runIfWaitingForDebugger", {}, session)
+            except CdpError as exc:
+                log.debug("runIfWaitingForDebugger: %s", exc)
 
     async def _answer(self, session: str, params: dict[str, Any]) -> None:
         """Answer one paused request, exactly once."""
@@ -324,7 +342,8 @@ class Door:
 
     def _record(self, method: str, url: str, reason: str, which_lock: str) -> None:
         """Lock one's own holds, which know the address but not yet the site."""
-        site = normalize_origin(url) or rule.scheme_of(url) + ":"
+        scheme = rule.scheme_of(url)
+        site = normalize_origin(url) or (f"{scheme}:" if scheme else "-")
         self._write_held(method, url, site, reason, which_lock)
 
     def _write_held(
