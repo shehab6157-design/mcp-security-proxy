@@ -95,7 +95,7 @@ class Door:
         self.error: str | None = None
         self.browser: Browser | None = None
         self.outlet = Outlet(
-            tickets=self.tickets, read_lock=self.read_lock, on_held=self._record_two
+            tickets=self.tickets, read_lock=self.read_lock, on_held=self._write_held
         )
 
         self._socket = None
@@ -323,12 +323,18 @@ class Door:
     # -- writing held requests down --------------------------------------------
 
     def _record(self, method: str, url: str, reason: str, which_lock: str) -> None:
+        """Lock one's own holds, which know the address but not yet the site."""
         site = normalize_origin(url) or rule.scheme_of(url) + ":"
-        self._record_two(method, url, site, reason, which_lock)
+        self._write_held(method, url, site, reason, which_lock)
 
-    def _record_two(
+    def _write_held(
         self, method: str, url: str, site: str, reason: str, which_lock: str = "two"
     ) -> None:
+        """One held request, everywhere it has to be written down.
+
+        Also the callback lock two is given, which is why which_lock defaults
+        to "two": the outlet knows the site already and nothing else.
+        """
         one = Held(method=method, site=site, reason=reason)
         self.held.append(one)
         if self._call_held is not None:

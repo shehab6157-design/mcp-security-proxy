@@ -160,7 +160,10 @@ so it dies with the guard instead of being left behind.
 Some requests never pause at lock one at all. A prerender and a service worker's update
 check are made by Chrome outside any target the door is attached to, so `Fetch` never
 fires and lock one has nothing to hold. They arrive at lock two with no ticket, which is
-exactly the case lock two exists for.
+exactly the case lock two exists for. The same is true of Chrome's own traffic: on every
+start, `logs/door.jsonl` opens with a refused time check to `clients2.google.com` and two
+refused tunnels to `www.google.com`, which the browser asks for before the agent has done
+anything at all.
 
 The rule itself is one small function. A site counts only if it is http or https and its
 scheme, host and port all match one site in the signed task lock. `GET`, `HEAD` and
