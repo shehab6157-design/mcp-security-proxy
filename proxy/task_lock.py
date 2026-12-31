@@ -53,6 +53,9 @@ TASK_LOCK_PATH = "config/task.yaml"
 PRIVATE_KEY_NAME = "task_key"
 PUBLIC_KEY_NAME = "task_key.pub"
 APPROVAL_TOKEN_NAME = "approval_token"
+# The key the tasting makes its field keys with. Named like the others:
+# a secret of this install, not a file anyone outside it is meant to read.
+TASTE_KEY_NAME = "taste_key"
 
 # The four things the lock says yes or no to.
 CAPABILITIES = ("pay", "send", "delete", "login")
@@ -171,6 +174,29 @@ def ensure_approval_token() -> str:
     token = secrets.token_urlsafe(32)
     _write_secret(path, token)
     return token
+
+
+def ensure_taste_key() -> bytes:
+    """The key door/taste_log.py makes a fixed field's key with.
+
+    A bare hash of a field's value would let anyone holding logs/taste.jsonl
+    confirm a guessed value by hashing it, which is most of what the log is
+    careful not to say. An HMAC under a key only this install has says nothing
+    to a reader without the key, and part 3 runs on this same machine and reads
+    this same file, so it can still compare a real press against a tasted one.
+
+    Made once and reused: a key that changed per run would make every record
+    written before it useless.
+    """
+    home = _ensure_home()
+    path = home / TASTE_KEY_NAME
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            return bytes.fromhex(existing)
+    key = secrets.token_bytes(32)
+    _write_secret(path, key.hex())
+    return key
 
 
 # --------------------------------------------------------------------------
