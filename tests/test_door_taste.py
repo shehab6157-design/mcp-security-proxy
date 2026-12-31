@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import socket
+import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -877,13 +877,22 @@ def test_the_taste_log_has_one_line_for_every_button(cases):
     assert {line["result"] for line in lines} <= {TASTED, NOT_SURE, NOT_TASTED}
 
 
-def without_the_hashes(line: dict) -> str:
-    """One log line with every hex digest taken out of it.
+def in_the_pages_own_words(line: dict) -> str:
+    """One log line with everything in it that the page did not choose removed.
 
-    A 64-character digest contains "499" or "123" sooner or later by chance, and
-    a test that searched the raw file would be reading the chain and the field
-    keys as if they were content. What is left here is everything the line says
-    in its own words.
+    Two things in a line are made of digits that nobody picked:
+
+      the hash chain and the field keys   a 64-character digest contains "499"
+          or "123" sooner or later by chance, so a test that searched the raw
+          file would be reading the chain as if it were content.
+      the port                            these servers bind to a free port, so
+          one run in some number gets 41239 or 12345 and every address in the
+          log then contains "123" - which is the test's own port and not a value
+          the page sent. This cost two green runs that were luck.
+
+    The authority is replaced rather than cut, so a host name is still checked:
+    only 127.0.0.1 and localhost with a port are neutralised, and anything else
+    a page might have put in an address stays here to be looked for.
     """
     kept = {name: value for name, value in line.items() if name not in ("entry_hash", "prev_hash")}
     kept["tried"] = [
@@ -896,13 +905,14 @@ def without_the_hashes(line: dict) -> str:
         }
         for one in kept.get("tried", [])
     ]
-    return json.dumps(kept, sort_keys=True)
+    said = json.dumps(kept, sort_keys=True)
+    return re.sub(r"(127\.0\.0\.1|localhost):\d+", r"\1:A-FREE-PORT", said)
 
 
 def test_no_value_no_body_and_no_word_of_the_pages_reached_the_log(cases):
     """secret=123 and amount=499 are all over that page, and "Case 19" names a
     button. The field names stay; nothing else does."""
-    said = "\n".join(without_the_hashes(line) for line in log_lines(cases["log"]))
+    said = "\n".join(in_the_pages_own_words(line) for line in log_lines(cases["log"]))
     # The values the page really sends, and the words on one of its buttons.
     for must_not_be_there in ("123", "499", "milk", "Case 19"):
         assert must_not_be_there not in said, f"{must_not_be_there!r} was written down"
