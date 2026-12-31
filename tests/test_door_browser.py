@@ -216,3 +216,24 @@ def test_the_switch_lets_chrome_outlive_the_guard(tmp_path):
         assert alive(chrome_pid), "the switch did not keep Chrome alive"
     finally:
         _clean_up(chrome_pid, profile)
+
+
+def test_the_spki_flag_names_the_door_s_own_key(tmp_path, monkeypatch):
+    """One key, named by its hash, for this browser and nothing else.
+
+    Lock two is the end of an https tunnel, so Chrome has to accept a
+    certificate the door made. It is told which key by hash, beside its own
+    throwaway --user-data-dir; nothing is installed in any trust store.
+    """
+    monkeypatch.setenv("AGENT_GUARD_HOME", str(tmp_path / "guard"))
+    from door.keys import door_tls_key, spki_hash
+
+    wanted = spki_hash(door_tls_key())
+    flags = Browser(outlet_port=8800, accept_key_hash=wanted).flags()
+    assert f"--ignore-certificate-errors-spki-list={wanted}" in flags
+    # And a browser that is not told stays as it was.
+    assert not [
+        one
+        for one in Browser(outlet_port=8800).flags()
+        if one.startswith("--ignore-certificate-errors")
+    ]

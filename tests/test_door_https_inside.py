@@ -122,6 +122,13 @@ def guard_home(tmp: Path):
 
 
 @contextmanager
+def guard_home_only(tmp: Path):
+    """A throwaway guard home, for the tests that need no browser."""
+    with guard_home(tmp):
+        yield
+
+
+@contextmanager
 def watching_the_locks(minted: list, tunnels: list):
     """Record what lock one minted and what lock two was asked to tunnel to."""
     keep_mint = the_tickets.Tickets.mint
@@ -302,3 +309,88 @@ def test_a_host_with_a_dot_at_its_end_needs_no_special_handling(tmp_path):
         "GET", "https://localhost.:8834/s1/x"
     )[1]
     assert seen["loaded"]
+
+
+# ---------------------------------------------------------------------------
+# the door's own key, and the certificates it makes
+# ---------------------------------------------------------------------------
+
+
+def test_the_door_s_key_is_made_once_and_kept_0600(tmp_path):
+    from proxy.task_lock import DOOR_TLS_KEY_NAME, ensure_door_tls_key, guard_home
+
+    with guard_home_only(tmp_path):
+        first = ensure_door_tls_key()
+        again = ensure_door_tls_key()
+        assert first == again, "a new key every run would make every record stale"
+        where = guard_home() / DOOR_TLS_KEY_NAME
+        assert oct(where.stat().st_mode & 0o777) == "0o600"
+        assert "PRIVATE KEY" in first
+
+
+def test_the_key_never_leaves_the_guard_home(tmp_path):
+    """load_cert_chain reads a chain from files, so the certificate is written
+    to one. The key is passed by its own path and never copied."""
+    from door.keys import Certificates, door_tls_key
+    from proxy.task_lock import DOOR_TLS_KEY_NAME, guard_home
+
+    with guard_home_only(tmp_path):
+        key = door_tls_key()
+        key_path = guard_home() / DOOR_TLS_KEY_NAME
+        made = Certificates(key, key_path)
+        try:
+            chain, used = made.files_for("localhost")
+            assert used == key_path
+            assert "CERTIFICATE" in chain.read_text(encoding="utf-8")
+            assert "PRIVATE KEY" not in chain.read_text(encoding="utf-8")
+            # and the same host is made once
+            assert made.files_for("localhost")[0] == chain
+            assert made.files_for("other") [0] != chain
+        finally:
+            made.close()
+        assert not made.where.exists()
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost",
+        "a" * 100 + ".example",
+        "127.0.0.1",
+        "[::1]",
+        "localhost.",
+    ],
+)
+def test_a_certificate_is_made_for_any_host_a_tunnel_can_name(tmp_path, host):
+    """A host name can be longer than a common name may be - 64 characters - so
+    the host goes in the subject alternative name and nowhere else."""
+    from cryptography import x509
+
+    from door.keys import SUBJECT, certificate_for, door_tls_key
+
+    with guard_home_only(tmp_path):
+        pem = certificate_for(host, door_tls_key())
+    made = x509.load_pem_x509_certificate(pem)
+    common = made.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
+    assert [one.value for one in common] == [SUBJECT]
+    inside = made.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    names = [str(one.value) for one in inside]
+    assert host in names or host.strip("[]") in names, names
+
+
+def test_the_spki_hash_is_of_the_key_in_the_guard_home(tmp_path):
+    import base64
+    import hashlib
+
+    from cryptography.hazmat.primitives import serialization
+
+    from door.keys import door_tls_key, spki_hash
+
+    with guard_home_only(tmp_path):
+        key = door_tls_key()
+        der = key.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        assert spki_hash(key) == base64.b64encode(hashlib.sha256(der).digest()).decode()
+        assert spki_hash(key) == spki_hash(door_tls_key())

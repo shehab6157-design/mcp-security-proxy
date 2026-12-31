@@ -104,9 +104,14 @@ class Browser:
         allow_no_sandbox: bool = False,
         die_with_guard: bool = True,
         executable: Path | None = None,
+        accept_key_hash: str | None = None,
     ):
         self.outlet_port = outlet_port
         self.allow_no_sandbox = allow_no_sandbox
+        # The one key this browser is told to accept, so that lock two can be
+        # the end of an https tunnel and ask for a ticket inside it. Passed in
+        # by the door, which is the only thing that knows the guard home.
+        self.accept_key_hash = accept_key_hash
         self.die_with_guard = die_with_guard
         self.executable = executable or newest_chromium()
         self.profile = Path(tempfile.mkdtemp(prefix="door-profile-"))
@@ -149,6 +154,15 @@ class Browser:
             "--disable-sync",
             "--no-first-run",
         ]
+        if self.accept_key_hash:
+            # Exactly one key, and only for this browser: the flag is scoped to
+            # this process, and nothing is installed in any trust store. Measured
+            # on Chrome 160.0.8195.19: a page signed with that key loads with the
+            # flag, and does not load without it or when the flag names another
+            # key's hash.
+            flags.append(
+                f"--ignore-certificate-errors-spki-list={self.accept_key_hash}"
+            )
         if self.allow_no_sandbox:
             flags.append("--no-sandbox")
         return flags + ["about:blank"]

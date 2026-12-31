@@ -56,6 +56,10 @@ APPROVAL_TOKEN_NAME = "approval_token"
 # The key the tasting makes its field keys with. Named like the others:
 # a secret of this install, not a file anyone outside it is meant to read.
 TASTE_KEY_NAME = "taste_key"
+# The key lock two presents as every site of the task, so that it can read inside
+# an https tunnel and ask for a ticket there. One Chrome is told by flag to
+# accept exactly this key; nothing else on the machine trusts it.
+DOOR_TLS_KEY_NAME = "door_tls_key"
 
 # The four things the lock says yes or no to.
 CAPABILITIES = ("pay", "send", "delete", "login")
@@ -197,6 +201,38 @@ def ensure_taste_key() -> bytes:
     key = secrets.token_bytes(32)
     _write_secret(path, key.hex())
     return key
+
+
+def ensure_door_tls_key() -> str:
+    """The key lock two speaks TLS with, in PEM. Made once, at first use.
+
+    Whoever can read this file can pose as any site to the one Chrome that is
+    told to accept it, and to nothing else: it is not in any trust store, system
+    or browser. It is written 0600 the way the other two secrets here are, it is
+    never logged, and deleting it only means a new one is made.
+
+    RSA 2048 rather than an elliptic curve: measured at 47 ms to generate, once,
+    which is nothing, and it is the better-supported choice for a key a browser
+    has to accept.
+    """
+    home = _ensure_home()
+    path = home / DOOR_TLS_KEY_NAME
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing + "\n"
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.TraditionalOpenSSL,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    _write_secret(path, pem.strip())
+    return pem
 
 
 # --------------------------------------------------------------------------

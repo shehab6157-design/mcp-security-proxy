@@ -43,6 +43,7 @@ from websockets.asyncio.client import connect
 
 from door import rule
 from door.browser import Browser
+from door.keys import door_tls_key, spki_hash
 from door.held_log import HeldLog
 from door.outlet import Held, Outlet
 from door.tickets import Tickets
@@ -201,6 +202,7 @@ class Door:
             outlet_port=port,
             allow_no_sandbox=self.allow_no_sandbox,
             die_with_guard=self.die_with_guard,
+            accept_key_hash=spki_hash(door_tls_key()),
         )
         self.browser.start()
 
