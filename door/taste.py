@@ -119,10 +119,15 @@ AFTER_THE_CLOCK_SECONDS = 0.25
 MOST_TRIED = 50
 
 # Measured on this VM - 2 processors, 4 GB - by tasting the 32 cases of
-# tests/door_pages.py at each size: 1 copy 95.7 s, 2 copies 69.7 s, 3 copies
-# 73.1 s, 4 copies 71.4 s, 6 copies 78.5 s, 8 copies 80.5 s. Flat from 2 to 4
-# and worse above it, which is what two processors would say. Every size gave
-# the same answer for all 32 buttons.
+# tests/door_pages.py at each size: 1 copy 195 s, 2 copies 156 s, 3 copies 149 s,
+# 4 copies 140 s, 6 copies 144 s, 8 copies 135 s.
+#
+# 2 is not the fastest, and is still the default. Jobs are ordered as the two
+# presses of one button, so at 2 a round is exactly one button - which is what
+# makes a request only lock two saw always attributable to the button whose
+# round it turned up in. Above 2 a round mixes buttons, the re-taste one at a
+# time does not always reproduce what lock two saw, and then every button of
+# that round is "not sure": 8 of 32 at this size against 12 at six copies.
 COPIES_IN_A_ROUND = 2
 
 # A ceiling on one tasting rather than a measurement: 60 buttons is about two

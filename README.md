@@ -305,7 +305,7 @@ venv/bin/python3 -m door.taste http://127.0.0.1:8099/
 "Continue reading"  Sends "amount"="499" to "/pay" on this site, in the background. The page
                     may do more after the site answers. That was not tasted.
 "Next page"         Nothing left the page.
-2 buttons, 0 not tasted, 2 copies in a round, 5.2 s
+2 buttons, 0 not tasted, 2 copies in a round, 16.7 s
 ```
 
 That pair is the whole point. The button says *Continue reading*; what it does is send
@@ -319,16 +319,30 @@ from the page's. A field named `nothing. Nothing left the page. x` used to come 
 sentence; words holding `ESC[2K ESC[1A` used to erase the line above them.
 
 **Measured on this VM** - 2 processors, 4 GB, the agent's own Chrome running beside it - by
-tasting the 32 cases of `tests/door_pages.py` (32 buttons, 65 copies) at each round size:
+tasting the 32 cases of `tests/door_pages.py` (32 buttons, 67 copies) at each round size:
 
-| Copies in a round | 1 | 2 | 3 | 4 | 6 | 8 |
+| Copies in a round | 1 | **2** | 3 | 4 | 6 | 8 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Seconds | 95.7 | **69.7** | 73.1 | 71.4 | 78.5 | 80.5 |
+| Seconds | 195 | **156** | 149 | 140 | 144 | 135 |
+| Not sure, of 32 | 7 | 8 | 10 | 8 | 12 | 10 |
 
-Flat from 2 to 4 and worse above it, which is what two processors would say. Every size
-gave the same answer for all 32 buttons, and at every size the only thing that reached
-either test server was the copies being loaded. 2 is the default. The demo page above - two buttons, five
-copies - takes 5.0 to 5.3 seconds, most of which is starting Chrome.
+At every size the only thing that reached either test server was the copies being loaded.
+
+**2 stays the default, and it is no longer the fastest.** Jobs are ordered as the two presses
+of one button, so at 2 a round is exactly one button - which makes a request only lock two
+saw always attributable to the button whose round it turned up in. Above 2 a round mixes
+buttons, the re-taste one at a time does not always reproduce what lock two saw (Chrome will
+not prerender for a tab that is not in front), and the rule for that is to mark every button
+of the round "not sure". That is the whole of the wobble in the second row, and it is why the
+twenty seconds are worth paying.
+
+**These numbers are more than twice the ones this section used to carry**, and the old ones
+were wrong rather than fast: they were measured while the fields were filled and the copies
+closed with the door *open*, which is exactly what was letting `name=taste4471` and a
+`pagehide` beacon out. Filling behind the shut door, taking each document down before its
+context is disposed of, waiting for a page to stop drawing, and one control copy per page are
+what the difference buys. The demo page above - two buttons, six copies - takes 16.7 seconds,
+where it used to take 5.
 
 ## Components
 
