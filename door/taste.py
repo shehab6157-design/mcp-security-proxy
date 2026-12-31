@@ -88,9 +88,20 @@ AFTER_THE_CLOCK_SECONDS = 0.25
 # wrongly, it is "not sure".
 MOST_TRIED = 50
 
-# Measured on this VM. See the README.
-COPIES_IN_A_ROUND = 3
+# Measured on this VM - 2 processors, 4 GB - by tasting the 32 cases of
+# tests/door_pages.py at each size: 1 copy 95.7 s, 2 copies 69.7 s, 3 copies
+# 73.1 s, 4 copies 71.4 s, 6 copies 78.5 s, 8 copies 80.5 s. Flat from 2 to 4
+# and worse above it, which is what two processors would say. Every size gave
+# the same answer for all 32 buttons.
+COPIES_IN_A_ROUND = 2
+
+# A ceiling on one tasting rather than a measurement: 60 buttons is about two
+# and a half minutes at the rate above, which is as long as a person should
+# wait for a tool. What is past it is "not tasted", and the tool says so.
 MOST_BUTTONS = 60
+
+# No copy of the 65 came close to this at any round size. It is here for a page
+# that hangs, not for a page that is merely slow.
 LOAD_SECONDS = 15.0
 
 TASTED = "tasted"
@@ -158,6 +169,7 @@ class Press:
     says: str = ""
     shows: str = ""
     there: bool = True
+    placed: bool = True
     loaded: bool = True
     lock_two: list[Tried] = field(default_factory=list)
     unattributed: bool = False
@@ -223,6 +235,9 @@ LOOK_SCRIPT = """
     y: box.y + box.height / 2,
     says: says(el),
     shows: el.href || '',
+    // An <area> of an image map, and anything hidden, has no box of its own.
+    // Pressing at 0,0 would press whatever is in the corner instead.
+    placed: box.width > 0 || box.height > 0,
   };
 })
 """ % (_SAYS, json.dumps(PRESSABLE))
@@ -333,10 +348,11 @@ def _header(headers: dict[str, str], wanted: str) -> str:
 
 
 def _multipart_fields(body: str, content_type: str) -> list[tuple[str, str]] | None:
-    """The field names of a FormData body, by its own boundary.
+    """Read a FormData body by its own boundary.
 
-    FormData is how a great many pages send a form, and without this half of
-    them would read as one opaque body with no field names at all.
+    content_type must be the header as it was sent, not lowercased: Chrome's
+    boundary is ----WebKitFormBoundary<random> and a lowercased copy of it
+    matches nothing in the body.
     """
     boundary = ""
     for bit in content_type.split(";"):
@@ -371,12 +387,15 @@ def _body_fields(body: str, headers: dict[str, str]) -> list[tuple[str, str]]:
     it is classified by the same three rules. Nothing is dropped and no field
     name is invented.
     """
-    content_type = _header(headers, "content-type").lower()
+    content_type = _header(headers, "content-type")
 
-    if "multipart/form-data" in content_type:
+    if "multipart/form-data" in content_type.lower():
+        # FormData is how a great many pages send a form, and without this half
+        # of them would read as one opaque body with no field names at all.
         parts = _multipart_fields(body, content_type)
         if parts is not None:
             return parts
+    content_type = content_type.lower()
 
     try:
         loaded = json.loads(body)
@@ -869,6 +888,8 @@ def build_button(
             )
         if not press.there:
             return Button(index, says, NOT_TASTED, "the button is not in a fresh copy")
+        if not press.placed:
+            return Button(index, says, NOT_TASTED, "it has no place on the page to press")
 
     ours = sorted(first.tried, key=_shape)
     theirs = sorted(second.tried, key=_shape)
@@ -1134,6 +1155,10 @@ class Tasting:
             if not seen:
                 await copy.close()
                 presses[job] = Press(there=False)
+                continue
+            if not seen.get("placed"):
+                await copy.close()
+                presses[job] = Press(placed=False)
                 continue
             copies[job] = (copy, seen)
 
