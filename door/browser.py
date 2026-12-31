@@ -136,6 +136,12 @@ class Browser:
             "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--disable-background-networking",
+            # Chrome asks a Google server what a form's fields mean as soon as
+            # a page has an input. Both locks refuse it, but it is Chrome's
+            # request and not the page's, and without this it lands in
+            # logs/door.jsonl and in every tasted button on a page with a form.
+            # The profile is thrown away, so autofill has nothing to offer here.
+            "--disable-features=AutofillServerCommunication",
             "--disable-component-update",
             "--disable-sync",
             "--no-first-run",
