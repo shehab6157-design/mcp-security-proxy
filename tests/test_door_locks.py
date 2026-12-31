@@ -389,3 +389,49 @@ def test_a_worker_that_refuses_fetch_is_still_released(lab):
     sent, held = _arm_with_a_broken_fetch(lab, "worker")
     assert "Runtime.runIfWaitingForDebugger" in sent
     assert held == []
+
+
+# ---------------------------------------------------------------------------
+# breaking
+# ---------------------------------------------------------------------------
+
+
+def _alive(pid: int) -> bool:
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def test_a_broken_door_takes_the_browser_and_the_outlet_with_it(lab):
+    """Setting the error only stops the next call. A page is already running.
+
+    Measured on another computer: with lock one's connection closed, a page
+    that was already open sent POST /pay and it arrived, because the browser
+    was still running and lock two was still listening.
+    """
+    live_task(lab, ["http://127.0.0.1:1"])
+    results: dict = {}
+
+    async def scenario():
+        async with door_for(door_config(lab)) as door:
+            assert not door.error, door.error
+            results["pid"] = door.browser.process.pid
+            results["port"] = door.outlet.port
+
+            door._break("closed by hand, the way a dropped CDP socket does it")
+
+            results["chrome_alive"] = _alive(results["pid"])
+            try:
+                with socket.create_connection(("127.0.0.1", results["port"]), timeout=2):
+                    results["outlet"] = "still open"
+            except OSError:
+                results["outlet"] = "refused"
+
+    anyio.run(scenario)
+
+    assert results["chrome_alive"] is False, "the browser outlived the door"
+    assert results["outlet"] == "refused", "lock two was still a way out"

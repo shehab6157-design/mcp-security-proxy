@@ -224,9 +224,21 @@ class Door:
         self._break("the browser connection closed")
 
     def _break(self, reason: str) -> None:
-        if self.error is None:
-            self.error = reason
-            log.error("the door is broken: %s", reason)
+        """The door is no longer a door. Stop being one.
+
+        Setting the error only stops the next tool call. A browser that is
+        already open goes on sending by itself - a page can post the moment
+        lock one stops answering - so the browser is stopped and lock two is
+        closed here, not when someone next asks.
+        """
+        if self.error is not None:
+            return
+        self.error = reason
+        log.error("the door is broken, stopping the browser: %s", reason)
+        self.outlet.stop()
+        if self.browser is not None:
+            self.browser.close()
+            self.browser = None
 
     def _spawn(self, coroutine) -> None:
         task = asyncio.create_task(coroutine)

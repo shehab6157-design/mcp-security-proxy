@@ -83,6 +83,15 @@ class Outlet:
         self.port = self._server.sockets[0].getsockname()[1]
         return self.port
 
+    def stop(self) -> None:
+        """Close the listening socket now, without waiting for the loop.
+
+        Door._break is synchronous and has to stop being a way out at once,
+        not on the next turn of the event loop.
+        """
+        if self._server is not None:
+            self._server.close()
+
     async def close(self) -> None:
         if self._server is not None:
             self._server.close()
