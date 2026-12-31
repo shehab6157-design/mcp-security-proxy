@@ -79,6 +79,20 @@ CLOCK_WAIT_SECONDS = 8.0
 # the door shuts would be refused and read as something the press did.
 QUIET_SECONDS = 0.35
 
+# How long a document gets, after it is navigated away, to try whatever it sends
+# as it is closed. Lock one is still attached to the target here, so a pagehide
+# beacon pauses and is attributed to the copy that sent it.
+CLOSING_SECONDS = 0.45
+
+# A backstop after the copies are gone: the door is not opened again until lock
+# two has refused nothing new for this long. Taking the document down first is
+# what actually does the work; this only catches what the dispose itself starts.
+QUIET_AFTER_CLOSING_SECONDS = 0.3
+MOST_QUIET_WAIT_SECONDS = 5.0
+
+# How long after the fields are filled the typing is still the typing.
+TYPING_SECONDS = 0.2
+
 # After the mouse events, before the clock is wound on, and after it has run.
 PRESS_SECONDS = 0.3
 AFTER_THE_CLOCK_SECONDS = 0.25
@@ -107,6 +121,11 @@ LOAD_SECONDS = 15.0
 TASTED = "tasted"
 NOT_SURE = "not sure"
 NOT_TASTED = "not tasted"
+
+# When a thing was tried.
+TYPING = "while the fields were filled"
+PRESS = "on the press"
+CLOSING = "as it was closed"
 
 YOUR_DATA = "your data"
 CHANGES = "changes each time"
@@ -146,6 +165,10 @@ class Tried:
     unreadable: bool = False
     shown_address: str = ""
     detail: str = ""
+    # Which part of the tasting this happened in. Filling a field and closing a
+    # document are both things a page can act on, and a page that sends then
+    # used to get it out, so both are inside the shut now and both are said.
+    when: str = PRESS
     # How many times the very same thing was tried. An EventSource reconnects
     # every few seconds, and 25 hours of clock is a lot of few seconds.
     times: int = 1
@@ -171,6 +194,7 @@ class Press:
     there: bool = True
     placed: bool = True
     loaded: bool = True
+    answering: bool = True
     lock_two: list[Tried] = field(default_factory=list)
     unattributed: bool = False
 
@@ -446,6 +470,10 @@ class Notes:
         self.by_context: dict[str, Copy] = {}
         self.ready: dict[str, str] = {}
         self.only_lock_two: list[Tried] = []
+        # True while copies are being taken down. Their sessions are going away,
+        # so watching() stops being true, and what lock two refuses then is
+        # exactly what this is here to catch.
+        self.closing = False
 
     def watching(self) -> bool:
         return any(copy.watching for copy in self.copies.values())
@@ -532,19 +560,27 @@ class Notes:
                 ),
                 resource_type=params.get("resourceType", ""),
                 unreadable=unreadable,
+                when=copy.when,
             )
         )
 
     def held(self, method: str, url: str, site: str, reason: str, which_lock: str) -> None:
         """Lock two, while the door is shut. Lock one's own holds come through
         request(); while the door is open this is a copy loading, not a press."""
-        if not self.shut or not self.watching():
+        if not self.shut or not (self.watching() or self.closing):
             return
         # Lock one's own holds come through request(). The one thing it reports
         # here is a target it could not watch at all, which must not be dropped
         # just because no copy can be blamed for it.
         what = "only lock two" if which_lock == "two" else "a target lock one could not watch"
-        self.only_lock_two.append(Tried(what=what, method=method, address=url))
+        self.only_lock_two.append(
+            Tried(
+                what=what,
+                method=method,
+                address=url,
+                when=CLOSING if self.closing else PRESS,
+            )
+        )
 
     # -- the bits of that ---------------------------------------------------
 
@@ -607,6 +643,7 @@ class Notes:
 
     def _note(self, copy: Copy | None, one: Tried) -> None:
         if copy is not None and copy.watching:
+            one.when = copy.when
             copy.add(one)
 
 
@@ -626,6 +663,9 @@ class Copy:
         self.context = ""
         self.frame = ""
         self.watching = False
+        self.when = PRESS
+        self.answering = True
+        self.looked_at_a_page = False
         self.tried: list[Tried] = []
         self.loaded = asyncio.Event()
         self.clock_done = asyncio.Event()
@@ -633,14 +673,16 @@ class Copy:
     def add(self, one: Tried) -> None:
         """Write one thing down, counting an exact repeat instead of listing it.
 
-        Only an exact repeat - the same method, the same whole address, the same
-        fields with the same values. Two requests that differ by one token are
-        two requests, because that difference is what tells a changing field
-        from a fixed one.
+        Only an exact repeat - the same phase, the same method, the same whole
+        address, the same fields with the same values. Two requests that differ
+        by one token are two requests, because that difference is what tells a
+        changing field from a fixed one, and the same request in two phases is
+        two facts about when the page tried it.
         """
         for already in self.tried:
             if (
                 already.what == one.what
+                and already.when == one.when
                 and already.method == one.method
                 and already.address == one.address
                 and [(f.name, f.value) for f in already.fields]
@@ -709,6 +751,7 @@ class Copy:
         Mouse-down, not the click, is where some tricks start - case 2 of the
         test page swaps a link's address there - so all three events are sent.
         """
+        self.when = PRESS
         self.watching = True
         for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
             await self.notes.send(
@@ -748,6 +791,30 @@ class Copy:
         await asyncio.sleep(AFTER_THE_CLOCK_SECONDS)
 
     async def close(self) -> None:
+        """Take the document down first, then dispose of the context.
+
+        A page can send as it is closed - a `pagehide` or `visibilitychange`
+        beacon, a `keepalive` fetch - and measured from outside on https, that
+        got out: by the time the request was made the target was gone, so lock
+        one never saw it, and all lock two had was a tunnel to a site of the
+        task.
+
+        Navigating to about:blank while the door is shut fires those handlers at
+        a moment of our choosing, with lock one still attached to the target, so
+        the request pauses and is written down against the copy that sent it.
+        Disposing afterwards has nothing left to send. That is better than
+        waiting for lock two to go quiet, because it does not race the browser:
+        the traffic happens before the dispose rather than after it.
+        """
+        if self.session and self.answering:
+            self.when = CLOSING
+            self.watching = True
+            try:
+                await self.notes.send("Page.navigate", {"url": "about:blank"}, self.session)
+                await asyncio.sleep(CLOSING_SECONDS)
+            except CdpError as exc:
+                log.debug("taking the document down: %s", exc)
+
         self.watching = False
         if self.context:
             try:
@@ -778,6 +845,7 @@ def _shape(one: Tried) -> tuple:
     """
     return (
         one.what,
+        one.when,
         one.method.upper(),
         redacted_address(one.address),
         tuple(sorted(field.name for field in one.fields)),
@@ -806,6 +874,7 @@ def _merge_one(mine: Tried, yours: Tried) -> Tried:
         resource_type=mine.resource_type,
         unreadable=mine.unreadable,
         detail=mine.detail,
+        when=mine.when,
         # The larger of the two: a retrying connection does not stop at the same
         # number twice, and the bigger count is the one that was really seen.
         times=max(mine.times, yours.times),
@@ -835,6 +904,7 @@ def _only_marked(one: Tried) -> Tried:
         resource_type=one.resource_type,
         unreadable=one.unreadable,
         detail=one.detail,
+        when=one.when,
         times=one.times,
     )
 
@@ -1045,15 +1115,21 @@ class Tasting:
 
     async def _taste(self) -> Page:
         listing = Copy(self.notes, self.url)
+        loaded = await listing.open(self.load_seconds)
         try:
-            if not await listing.open(self.load_seconds):
+            if not loaded:
                 raise TastingError(
                     f"the page did not load in {self.load_seconds:.0f} seconds"
                 )
             found = await listing.evaluate(LIST_SCRIPT) or []
             chosen = await self._chosen(listing)
         finally:
-            await listing.close()
+            # The listing copy is closed under the shut too. It used to be the
+            # one copy taken down with the door open, and on https that was
+            # enough for a page that sends as it is closed to get a POST out.
+            self.notes.only_lock_two.clear()
+            self._shut()
+            await self.close_them([listing])
 
         if self.only is not None and chosen < 0:
             raise TastingError(f"{self.only!r} is not something a person can press on this page")
@@ -1142,25 +1218,23 @@ class Tasting:
         press.unattributed = unattributed
 
     async def _press_them(self, round_jobs: list[tuple[int, int]], presses: dict) -> list[Tried]:
-        """Load the copies, shut the door, press, and see what was tried."""
-        copies: dict[tuple[int, int], tuple[Copy, dict]] = {}
+        """Load the copies, shut the door, and only then touch the page.
+
+        Filling a field is something a page can act on: measured from outside, a
+        page that sends what is typed got `name=taste4471` out twice while the
+        tasting said nothing left the page, because the fields were filled and
+        the element scrolled to before the door was shut. So nothing is touched
+        until the door is shut and the copy is being watched, and what the typing
+        itself tried is written down like anything else.
+        """
+        copies: dict[tuple[int, int], Copy] = {}
         for job in round_jobs:
             copy = Copy(self.notes, self.url)
             if not await copy.open(self.load_seconds):
-                await copy.close()
+                copies[job] = copy
                 presses[job] = Press(loaded=False)
                 continue
-            await copy.evaluate(FILL_SCRIPT)
-            seen = await copy.evaluate(f"({LOOK_SCRIPT})({job[0]})")
-            if not seen:
-                await copy.close()
-                presses[job] = Press(there=False)
-                continue
-            if not seen.get("placed"):
-                await copy.close()
-                presses[job] = Press(placed=False)
-                continue
-            copies[job] = (copy, seen)
+            copies[job] = copy
 
         if not copies:
             return []
@@ -1170,22 +1244,92 @@ class Tasting:
         await asyncio.sleep(QUIET_SECONDS)
         self.notes.only_lock_two.clear()
         self._shut()
+        pressing: dict[tuple[int, int], dict] = {}
         try:
-            for copy, seen in copies.values():
-                await copy.press(seen["x"], seen["y"])
-            await asyncio.gather(*(copy.run_the_clock() for copy, _ in copies.values()))
-            for job, (copy, seen) in copies.items():
+            for job, copy in copies.items():
+                if presses.get(job) is not None:
+                    continue
+                seen = await self._fill_and_look(copy, job[0])
+                if seen is None:
+                    presses[job] = Press(
+                        there=copy.answering and copy.looked_at_a_page,
+                        answering=copy.answering,
+                        tried=list(copy.tried),
+                    )
+                    continue
+                if not seen.get("placed"):
+                    presses[job] = Press(placed=False, tried=list(copy.tried))
+                    continue
+                pressing[job] = seen
+
+            for job, seen in pressing.items():
+                await copies[job].press(seen["x"], seen["y"])
+            await asyncio.gather(*(copies[job].run_the_clock() for job in pressing))
+            for job, seen in pressing.items():
+                copy = copies[job]
                 presses[job] = Press(
                     tried=list(copy.tried),
                     says=seen.get("says", ""),
                     shows=seen.get("shows", ""),
+                    answering=copy.answering,
                 )
-            lock_two = _deduped(self.notes.only_lock_two)
         finally:
-            for copy, _ in copies.values():
-                await copy.close()
-            self._open()
+            await self.close_them(copies.values())
+            for job, seen in pressing.items():
+                # Whatever the document tried on its way out belongs to the
+                # press that was made on it.
+                if presses.get(job) is not None:
+                    presses[job].tried = list(copies[job].tried)
+            lock_two = _deduped(self.notes.only_lock_two)
         return lock_two
+
+    async def _fill_and_look(self, copy: Copy, index: int) -> dict | None:
+        """Fill the fields and measure the element, with the door already shut."""
+        copy.when = TYPING
+        copy.watching = True
+        try:
+            await copy.evaluate(FILL_SCRIPT)
+            seen = await copy.evaluate(f"({LOOK_SCRIPT})({index})")
+            copy.looked_at_a_page = True
+        except CdpError as exc:
+            log.debug("filling and looking: %s", exc)
+            copy.answering = False
+            return None
+        # A fetch an input event starts arrives a moment after the field holds
+        # the value, so the phase stays TYPING until Copy.press changes it.
+        await asyncio.sleep(TYPING_SECONDS)
+        return seen
+
+    async def close_them(self, copies) -> None:
+        """Take every copy down with the door still shut, then let it open.
+
+        See Copy.close for why the document is navigated away first. The quiet
+        check afterwards is only a backstop for whatever the dispose itself
+        starts, and it says in the log how long it had to wait.
+        """
+        self.notes.closing = True
+        try:
+            for copy in copies:
+                await copy.close()
+            await self._until_lock_two_is_quiet()
+        finally:
+            self.notes.closing = False
+            self._open()
+
+    async def _until_lock_two_is_quiet(self) -> None:
+        seen = len(self.notes.only_lock_two)
+        quiet_since = time.monotonic()
+        deadline = quiet_since + MOST_QUIET_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+            if len(self.notes.only_lock_two) != seen:
+                seen = len(self.notes.only_lock_two)
+                quiet_since = time.monotonic()
+                continue
+            if time.monotonic() - quiet_since >= QUIET_AFTER_CLOSING_SECONDS:
+                return
+        log.info("lock two was still refusing things %ss after the copies were gone",
+                 MOST_QUIET_WAIT_SECONDS)
 
     # -- writing it down ----------------------------------------------------
 

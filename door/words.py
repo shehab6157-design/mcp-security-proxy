@@ -129,15 +129,47 @@ def _other_for_a_person(one: Any, page: str) -> str:
     return ""
 
 
+# The phases a thing can be tried in, in the order they happen. The press is
+# unprefixed; the other two are named, because a page that sends while a field is
+# filled or while it is being closed is doing something a person should hear
+# about separately from what the press did.
+PRESS = "on the press"
+PHASES = ("while the fields were filled", "on the press", "as it was closed")
+
+
+def _one_for_a_person(one: Any, page: str) -> str:
+    if one.what == "request":
+        return _request_for_a_person(one, page)
+    return _other_for_a_person(one, page)
+
+
 def what_it_tried(button: Any, page: str) -> list[str]:
-    """One sentence for each thing the press tried, in the order it tried them."""
-    said = []
-    for one in button.tried:
-        if one.what == "request":
-            said.append(_request_for_a_person(one, page))
+    """One sentence for each thing that was tried, grouped by when it happened."""
+    said: list[str] = []
+    for phase in PHASES:
+        of_this_phase = [
+            _one_for_a_person(one, page)
+            for one in button.tried
+            if getattr(one, "when", PRESS) == phase
+        ]
+        of_this_phase = [sentence for sentence in of_this_phase if sentence]
+        if not of_this_phase:
+            continue
+        if phase == PRESS:
+            said.extend(of_this_phase)
         else:
-            said.append(_other_for_a_person(one, page))
-    return [sentence for sentence in said if sentence]
+            said.append(phase[0].upper() + phase[1:] + ": " + " ".join(of_this_phase))
+    # Anything with a phase this does not know about is still said.
+    said.extend(
+        sentence
+        for sentence in (
+            _one_for_a_person(one, page)
+            for one in button.tried
+            if getattr(one, "when", PRESS) not in PHASES
+        )
+        if sentence
+    )
+    return said
 
 
 def for_a_person(button: Any, page: str) -> str:

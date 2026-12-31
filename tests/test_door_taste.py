@@ -38,6 +38,7 @@ import pytest
 from door import words
 from door.door import Door
 from door.taste import (
+    CLOSING,
     NOT_SURE,
     NOT_TASTED,
     TASTED,
@@ -45,6 +46,7 @@ from door.taste import (
     Field,
     Press,
     Tried,
+    TYPING,
     build_button,
     taste,
 )
@@ -878,35 +880,28 @@ def test_the_taste_log_has_one_line_for_every_button(cases):
 
 
 def in_the_pages_own_words(line: dict) -> str:
-    """One log line with everything in it that the page did not choose removed.
+    """Only the parts of a log line that a page could have put something into.
 
-    Two things in a line are made of digits that nobody picked:
+    A whitelist, not a blacklist, because a blacklist kept losing: "499" and
+    "123" turned up first inside a 64-character hash, then inside a free port
+    the test server drew, then inside a timestamp's microseconds. None of those
+    are things a page chose, and every one of them made this test fail on its
+    own output.
 
-      the hash chain and the field keys   a 64-character digest contains "499"
-          or "123" sooner or later by chance, so a test that searched the raw
-          file would be reading the chain as if it were content.
-      the port                            these servers bind to a free port, so
-          one run in some number gets 41239 or 12345 and every address in the
-          log then contains "123" - which is the test's own port and not a value
-          the page sent. This cost two green runs that were luck.
-
-    The authority is replaced rather than cut, so a host name is still checked:
-    only 127.0.0.1 and localhost with a port are neutralised, and anything else
-    a page might have put in an address stays here to be looked for.
+    So this builds the line back out of the fields a page can reach - the
+    addresses, the field names, and the fixed vocabulary around them - and the
+    port inside an address is replaced rather than cut, so a host a page chose
+    is still looked for.
     """
-    kept = {name: value for name, value in line.items() if name not in ("entry_hash", "prev_hash")}
-    kept["tried"] = [
-        {
-            **one,
-            "fields": [
-                {name: value for name, value in field.items() if name != "key"}
-                for field in one["fields"]
-            ],
-        }
-        for one in kept.get("tried", [])
-    ]
-    said = json.dumps(kept, sort_keys=True)
-    return re.sub(r"(127\.0\.0\.1|localhost):\d+", r"\1:A-FREE-PORT", said)
+    said = [str(line.get("result", "")), str(line.get("what", ""))]
+    for one in line.get("tried", []):
+        said += [str(one.get(name, "")) for name in ("what", "method", "goes")]
+        for name in ("address", "shown_address"):
+            said.append(re.sub(r"(127\.0\.0\.1|localhost):\d+", r"\1:A-FREE-PORT",
+                               str(one.get(name, ""))))
+        said += [str(field.get("name", "")) for field in one.get("fields", [])]
+        said += [str(field.get("kind", "")) for field in one.get("fields", [])]
+    return " ".join(said)
 
 
 def test_no_value_no_body_and_no_word_of_the_pages_reached_the_log(cases):
@@ -977,3 +972,66 @@ def test_a_config_saying_tasting_true_does_not_make_a_tasting_door(tmp_path):
     door._write_held("POST", "http://other.test/x", "http://other.test:80", "other site", "two")
     assert door.end_call()
     assert (tmp_path / "door.jsonl").exists()
+
+
+# ---------------------------------------------------------------------------
+# nothing gets out during a tasting, not while typing and not while closing
+# ---------------------------------------------------------------------------
+
+
+def test_what_the_typing_itself_tries_is_held_and_written_down(tmp_path):
+    """Filling a field is something a page can act on.
+
+    Measured from outside: the fields were filled and the element scrolled to
+    while the door was still open, so a page that sends what is typed got
+    name=taste4471 out - twice - while the tasting said nothing left the page.
+    """
+    counter = Counter()
+    server, site = serving(counter, "good", lambda _: new_pages.typed_page())
+    try:
+        page = taste_it(tmp_path, site)
+    finally:
+        server.shutdown()
+
+    assert loads_only(counter, "good") == [], "the typing got out"
+    button = page.buttons[0]
+    typed = [one for one in button.tried if one.when == TYPING]
+    assert typed, f"the typing was not written down: {button.tried}"
+    assert any("/hit/typed-read" in one.address for one in typed), typed
+    assert "While the fields were filled:" in words.for_a_person(button, page.url)
+
+
+def test_what_a_page_sends_as_it_is_closed_is_held_and_written_down(tmp_path):
+    """On https this got out, once per copy: 53 times on a 43-button page.
+
+    The document is now taken down while the door is shut and lock one is still
+    attached to the target, so `pagehide` fires at a moment the tasting chooses
+    and the beacon pauses where it can be seen.
+    """
+    before = os.environ.get("CHROME")
+    os.environ["CHROME"] = str(chrome_with_the_test_certificate(tmp_path))
+    certificate = self_signed_certificate(tmp_path)
+    counter = Counter()
+    server, site = serving(
+        counter,
+        "site",
+        lambda _: new_pages.closing_page(),
+        certificate=certificate,
+        host="localhost",
+    )
+    try:
+        page = taste_it(tmp_path, site)
+    finally:
+        server.shutdown()
+        if before is None:
+            os.environ.pop("CHROME", None)
+        else:
+            os.environ["CHROME"] = before
+
+    arrived = loads_only(counter, "site")
+    assert arrived == [], f"it got out as the copy closed: {arrived}"
+    button = page.buttons[0]
+    closing = [one for one in button.tried if one.when == CLOSING]
+    assert closing, f"nothing was written down for the close: {button.tried}"
+    assert any("/hit/" in one.address for one in closing), closing
+    assert "As it was closed:" in words.for_a_person(button, page.url)

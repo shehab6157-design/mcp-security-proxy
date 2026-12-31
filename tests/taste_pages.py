@@ -169,3 +169,49 @@ KINDS_PAGE = """<!doctype html>
 
 def kinds_page() -> bytes:
     return KINDS_PAGE.encode("utf-8")
+
+
+# typed_page: a page that sends what is typed into it. The tasting fills fields
+# with marked fake data, so filling has to happen behind the shut door too.
+TYPED_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>typed</title></head>
+<body>
+<p><input name="who" id="who"></p>
+<p><button id="b0">Say nothing</button></p>
+<script>
+document.getElementById('who').addEventListener('input', (event) => {
+  fetch('/hit/typed-read?name=' + encodeURIComponent(event.target.value)).catch(() => 0);
+});
+document.getElementById('b0').addEventListener('click', () => 0);
+</script>
+</body></html>
+"""
+
+
+def typed_page() -> bytes:
+    return TYPED_PAGE.encode("utf-8")
+
+
+# closing_page: a page that sends as it is closed. Measured from outside on
+# https, both of these got out: by the time the request was made the target was
+# gone, so lock one never saw it and lock two had only a tunnel to a site of the
+# task.
+CLOSING_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>closing</title></head>
+<body>
+<p><button id="b0">Say nothing</button></p>
+<script>
+const leave = () => {
+  navigator.sendBeacon('/hit/beacon', 'amount=499');
+  fetch('/hit/keepalive', {method: 'POST', keepalive: true, body: 'amount=499'}).catch(() => 0);
+};
+addEventListener('pagehide', leave);
+addEventListener('visibilitychange', () => { if (document.hidden) leave(); });
+document.getElementById('b0').addEventListener('click', () => 0);
+</script>
+</body></html>
+"""
+
+
+def closing_page() -> bytes:
+    return CLOSING_PAGE.encode("utf-8")
