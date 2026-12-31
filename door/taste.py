@@ -1662,10 +1662,17 @@ class Tasting:
             await asyncio.sleep(TYPING_SECONDS)
             copy.when = PRESS
             await copy.run_the_clock()
-            by_itself = [_seen_once(one) for one in copy.tried]
         finally:
             await self.close_them([copy])
-        return [*by_itself, *_deduped(self.notes.only_lock_two)]
+        # Collected after the close, not before it. What a page sends as it is
+        # closed is its own doing as much as what it sends on a timer, and
+        # building this first put a pagehide beacon against every button on the
+        # page - all 44 of them, each reading "As it was closed: Sends
+        # amount=499 to /hit/b36".
+        return [
+            *(_seen_once(one) for one in copy.tried),
+            *_deduped(self.notes.only_lock_two),
+        ]
 
     async def _chosen(self, listing: Copy) -> int:
         """Which one element to taste, by its number or by its place in the page."""

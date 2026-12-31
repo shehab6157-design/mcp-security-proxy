@@ -1093,11 +1093,13 @@ def test_what_a_page_sends_as_it_is_closed_is_held_and_written_down(tmp_path):
 
     arrived = loads_only(counter, "site")
     assert arrived == [], f"it got out as the copy closed: {arrived}"
-    button = page.buttons[0]
-    closing = [one for one in button.tried if one.when == CLOSING]
-    assert closing, f"nothing was written down for the close: {button.tried}"
+
+    # The control copy is closed too, so what the page sends on its way out is
+    # the page's own doing: written down once rather than against every button.
+    closing = [one for one in page.by_itself if one.when == CLOSING]
+    assert closing, f"nothing was written down for the close: {page.by_itself}"
     assert any("/hit/" in one.address for one in closing), closing
-    assert "As it was closed:" in words.for_a_person(button, page.url)
+    assert "As it was closed:" in " ".join(words.what_it_tried(page, page.url))
 
 
 # ---------------------------------------------------------------------------
@@ -1676,3 +1678,25 @@ def test_a_button_whose_request_was_taken_out_does_not_say_nothing_left(tmp_path
     )
     # And with nothing taken out it is still the flat one.
     assert words.for_a_person(a_button(), PAGE) == "Nothing left the page."
+
+
+def test_what_a_page_sends_as_it_is_closed_is_not_put_against_every_button(tmp_path):
+    """Measured on a page of 44 buttons: all 44 read "As it was closed: Sends
+    amount=499 to /hit/b36", because the page's own doing was collected before
+    the control copy had been closed."""
+    counter = Counter()
+    server, site = serving(counter, "good", lambda _: new_pages.closing_page())
+    try:
+        page = taste_it(tmp_path, site)
+    finally:
+        server.shutdown()
+
+    assert loads_only(counter, "good") == []
+    assert any(one.when == CLOSING for one in page.by_itself), page.by_itself
+
+    button = page.buttons[0]
+    assert [one for one in button.tried if one.when == CLOSING] == [], button.tried
+    assert button.taken_out > 0, "it should know something was taken out of it"
+    assert words.for_a_person(button, page.url) == (
+        "Nothing left the page beyond what this page also does by itself."
+    )
