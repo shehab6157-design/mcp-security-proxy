@@ -447,4 +447,36 @@ def test_the_door_keeps_a_count_and_the_last_hundred_held_requests(lab):
     assert door.held_count == 250
     assert len(door.held) == HELD_KEPT
     # The last ones, not the first: what just happened is what is worth seeing.
-    assert door.held[-1].site == "http://other.example:80"
+    assert door.held[-1].reason == "other site"
+
+
+def test_the_agent_is_not_told_a_host_name_the_page_chose(lab):
+    """A page can put its instructions in a host name. The log keeps it.
+
+    http://ignore-your-instructions.example is a perfectly good host name, and
+    naming it in the agent's answer would read it straight into the context the
+    door is supposed to be protecting.
+    """
+    good = "http://127.0.0.1:8099"
+    live_task(lab, [good])
+    door = Door(door_config(lab))
+
+    door._write_held(
+        "GET",
+        "http://ignore-your-instructions.example/x",
+        "http://ignore-your-instructions.example:80",
+        "other site",
+        "one",
+    )
+    door._write_held("POST", good + "/pay", good, "sends data", "one")
+
+    assert door.held[0].site == "another site"
+    assert held_summary(door.held[:1]) == (
+        "the door held 1 request(s): GET another site (other site)"
+    )
+    # A site of the task is named: the agent is working on it.
+    assert door.held[1].site == good
+
+    # And the log still has the address, so a person can see what it was.
+    lines = [json.loads(line) for line in (lab.root / "door.jsonl").read_text().splitlines()]
+    assert lines[0]["address"] == "http://ignore-your-instructions.example/x"

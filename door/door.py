@@ -365,6 +365,21 @@ class Door:
         site = normalize_origin(url) or (f"{scheme}:" if scheme else "-")
         self._write_held(method, url, site, reason, which_lock)
 
+    def _site_for_the_agent(self, site: str) -> str:
+        """A host the page chose is not something to repeat to the agent.
+
+        A page can ask for http://ignore-your-instructions.example and have the
+        door read that name back into the agent's context. A site of the task
+        is named, because the agent is working on it; anything else is just
+        another site. The log keeps the address either way.
+        """
+        if "//" not in site:
+            return site
+        lock, _ = self.read_lock()
+        if lock is not None and site in lock.sites:
+            return site
+        return "another site"
+
     def _write_held(
         self, method: str, url: str, site: str, reason: str, which_lock: str = "two"
     ) -> None:
@@ -373,7 +388,7 @@ class Door:
         Also the callback lock two is given, which is why which_lock defaults
         to "two": the outlet knows the site already and nothing else.
         """
-        one = Held(method=method, site=site, reason=reason)
+        one = Held(method=method, site=self._site_for_the_agent(site), reason=reason)
         self.held.append(one)
         self.held_count += 1
         if len(self.held) > HELD_KEPT:
