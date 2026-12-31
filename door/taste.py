@@ -96,6 +96,10 @@ MOST_QUIET_WAIT_SECONDS = 5.0
 STILL_SECONDS = 0.4
 SETTLE_SECONDS = 5.0
 
+# How long a page that has stopped drawing but keeps asking for things is waited
+# on before it is called settled anyway.
+ASKING_PATIENCE = 1.2
+
 # The one copy that lists the page waits at least this long after its load, so a
 # button drawn a few seconds later is still listed. It is per page, not per copy:
 # every other copy then waits only until it has as many things to press as the
@@ -142,6 +146,9 @@ CLOSING = "as it was closed"
 YOUR_DATA = "your data"
 CHANGES = "changes each time"
 FIXED = "fixed"
+# Two presses that tried different things were compared on nothing, so their
+# values are not "changes each time" - they were never put side by side at all.
+NOT_COMPARED = "not compared"
 
 # Request kinds whose answer the page can read: data, or code. A press that made
 # one of these may do more once the site answers, and that answer was held.
@@ -164,6 +171,10 @@ class Field:
     name: str
     kind: str
     value: str
+    # True when two requests of the same shape carried different values for it.
+    # A page that polls with a changing token says so here rather than filling
+    # the record with one line per poll.
+    varied: bool = False
 
 
 @dataclass
@@ -226,9 +237,16 @@ class Page:
     # Nothing inside a frame is looked at. The count is reported rather than
     # quietly dropped, so part 3 can ask a person about them.
     frames_not_looked_into: int = 0
+    # What the page tried with nothing pressed at all.
+    by_itself: list[Tried] = field(default_factory=list)
     # The sites the task lock names, so the agent's form can say "a site of the
     # task" without ever repeating a host a page chose.
     task_sites: tuple[str, ...] = ()
+
+    @property
+    def tried(self) -> list[Tried]:
+        """What the page did by itself, under the name door/words.py reads."""
+        return self.by_itself
 
     def not_tasted(self) -> int:
         return sum(1 for button in self.buttons if button.result == NOT_TASTED)
@@ -806,6 +824,11 @@ class Copy:
         self.when = PRESS
         self.answering = True
         self.looked_at_a_page = False
+        # Everything tried, counted before it is collapsed onto a line. The
+        # clock is stopped on this, not on the length of the record: a page
+        # polling every two seconds collapses to one line and would never trip
+        # a guard that counted lines.
+        self.how_much = 0
         self.tried: list[Tried] = []
         self.loaded = asyncio.Event()
         self.clock_done = asyncio.Event()
@@ -813,22 +836,29 @@ class Copy:
     def add(self, one: Tried) -> None:
         """Write one thing down, counting an exact repeat instead of listing it.
 
-        Only an exact repeat - the same phase, the same method, the same whole
-        address, the same fields with the same values. Two requests that differ
-        by one token are two requests, because that difference is what tells a
-        changing field from a fixed one, and the same request in two phases is
-        two facts about when the page tried it.
+        The same shape is one line with a count: the same phase, the same method,
+        the same address with its values cut out, and the same field names. A
+        page that polls every two seconds with a changing token in the address
+        made 7587 lines of one button's record otherwise, and a sentence 50
+        sentences long.
+
+        A value that differed between two of them is marked as having varied, so
+        nothing is lost by counting them together: that is exactly what tells a
+        changing field from a fixed one.
         """
+        self.how_much += 1
         for already in self.tried:
             if (
                 already.what == one.what
                 and already.when == one.when
                 and already.method == one.method
-                and already.address == one.address
-                and [(f.name, f.value) for f in already.fields]
-                == [(f.name, f.value) for f in one.fields]
+                and redacted_address(already.address) == redacted_address(one.address)
+                and [f.name for f in already.fields] == [f.name for f in one.fields]
             ):
                 already.times += 1
+                for kept, now in zip(already.fields, one.fields):
+                    if kept.value != now.value:
+                        kept.varied = True
                 return
         if len(self.tried) >= MOST_TRIED:
             if self.tried[-1].what != "too many to write down":
@@ -904,9 +934,9 @@ class Copy:
         Returns whether the page ever did go still - a page that talks to itself
         never does, and that is what the limit is for.
         """
-        was: Any = None
+        elements = requests = None
         started = time.monotonic()
-        still_since = started
+        drawing_since = asking_since = started
         deadline = started + most_seconds
         while time.monotonic() < deadline:
             try:
@@ -916,13 +946,21 @@ class Copy:
                 return False
             if not isinstance(now, dict):
                 return False
-            if now != was:
-                was = now
-                still_since = time.monotonic()
-            elif (
-                time.monotonic() - still_since >= STILL_SECONDS
-                and time.monotonic() - started >= least_seconds
-            ):
+            if now.get("elements") != elements:
+                elements = now.get("elements")
+                drawing_since = time.monotonic()
+            if now.get("requests") != requests:
+                requests = now.get("requests")
+                asking_since = time.monotonic()
+
+            moment = time.monotonic()
+            drawn = moment - drawing_since >= STILL_SECONDS
+            quiet = moment - asking_since >= STILL_SECONDS
+            long_enough = moment - started >= least_seconds
+            # A page that has stopped drawing but keeps asking for things is
+            # talking to itself, not still loading. Waiting out the whole limit
+            # for that cost every copy of a page that polls five seconds.
+            if drawn and long_enough and (quiet or moment - drawing_since >= ASKING_PATIENCE):
                 return True
             await asyncio.sleep(0.12)
         log.info("the page was still changing after %ss", most_seconds)
@@ -987,10 +1025,31 @@ class Copy:
             return
         try:
             async with asyncio.timeout(CLOCK_WAIT_SECONDS):
-                await self.clock_done.wait()
+                await asyncio.gather(self.clock_done.wait(), self._stop_if_it_runs_away())
         except TimeoutError:
             log.debug("the clock did not finish inside %s s", CLOCK_WAIT_SECONDS)
         await asyncio.sleep(AFTER_THE_CLOCK_SECONDS)
+
+    async def _stop_if_it_runs_away(self) -> None:
+        """Pause the clock for a copy that has tried far more than it can report.
+
+        Twenty-five virtual hours of a page that does something every two seconds
+        is tens of thousands of requests, and the tasting cannot say anything
+        useful about the far end of that. It stops winding the clock on and says
+        so through the "too many to write down" note instead.
+        """
+        while not self.clock_done.is_set():
+            if self.how_much > MOST_TRIED:
+                log.info("stopping the clock: the copy has tried %d things", self.how_much)
+                try:
+                    await self.notes.send(
+                        "Emulation.setVirtualTimePolicy", {"policy": "pause"}, self.session
+                    )
+                except CdpError as exc:
+                    log.debug("pausing the clock: %s", exc)
+                self.clock_done.set()
+                return
+            await asyncio.sleep(0.1)
 
     async def close(self) -> None:
         """Take the document down first, then dispose of the context.
@@ -1062,6 +1121,8 @@ def _merge_one(mine: Tried, yours: Tried) -> Tried:
     for field_of_mine, field_of_yours in zip(ours, theirs):
         if MARK in field_of_mine.value:
             kind = YOUR_DATA
+        elif field_of_mine.varied or field_of_yours.varied:
+            kind = CHANGES
         elif field_of_mine.value != field_of_yours.value:
             kind = CHANGES
         else:
@@ -1111,6 +1172,49 @@ def _only_marked(one: Tried) -> Tried:
     )
 
 
+def _doing(one: Tried) -> tuple:
+    """What a page does, by method, address without values, and field names.
+
+    Without the phase and without a count: the page polls in every phase of every
+    copy, so matching on those would miss most of it.
+    """
+    return (
+        one.what,
+        one.method.upper(),
+        redacted_address(one.address),
+        tuple(sorted(field.name for field in one.fields)),
+    )
+
+
+def _seen_once(one: Tried) -> Tried:
+    """One thing the control copy tried, with its fields named as best they can be.
+
+    There is one control copy, so nothing was compared with anything: a value
+    carrying the marked fake data is still ours, and everything else is honestly
+    "not compared" rather than called fixed.
+    """
+    return Tried(
+        what=one.what,
+        method=one.method,
+        address=one.address,
+        fields=[
+            Field(
+                name=field_of_one.name,
+                kind=YOUR_DATA if MARK in field_of_one.value else NOT_COMPARED,
+                value=field_of_one.value,
+            )
+            for field_of_one in one.fields
+        ],
+        opens_a_page=one.opens_a_page,
+        resource_type=one.resource_type,
+        unreadable=one.unreadable,
+        detail=one.detail,
+        kind=one.kind,
+        when=one.when,
+        times=one.times,
+    )
+
+
 def _deduped(tried: Iterable[Tried]) -> list[Tried]:
     kept: list[Tried] = []
     seen: set[tuple[str, str]] = set()
@@ -1149,8 +1253,13 @@ def build_button(
     first: Press | None,
     second: Press | None,
     load_seconds: float = LOAD_SECONDS,
+    its_own: set[tuple] = frozenset(),
 ) -> Button:
-    """The two presses of one button, turned into one answer about it."""
+    """The two presses of one button, turned into one answer about it.
+
+    its_own is what the page does with nothing pressed, and it is taken out:
+    otherwise every button on a page that polls carries the polling.
+    """
     for press in (first, second):
         if press is None:
             return Button(index, says, NOT_TASTED, "it was never pressed")
@@ -1167,8 +1276,8 @@ def build_button(
         if not press.answering:
             return Button(index, says, NOT_TASTED, "its copy stopped answering")
 
-    ours = sorted(first.tried, key=_shape)
-    theirs = sorted(second.tried, key=_shape)
+    ours = sorted((one for one in first.tried if _doing(one) not in its_own), key=_shape)
+    theirs = sorted((one for one in second.tried if _doing(one) not in its_own), key=_shape)
     agree = [_shape(one) for one in ours] == [_shape(one) for one in theirs]
 
     if agree:
@@ -1354,6 +1463,9 @@ class Tasting:
             indexes = list(range(min(len(found), self.most_buttons)))
             over = list(range(self.most_buttons, len(found)))
 
+        by_itself = await self.what_the_page_does_by_itself()
+        its_own = {_doing(one) for one in by_itself}
+
         presses: dict[tuple[int, int], Press] = {}
         jobs = [(index, turn) for index in indexes for turn in (1, 2)]
         for round_jobs in _rounds(jobs, self.copies_in_a_round):
@@ -1366,6 +1478,7 @@ class Tasting:
                 presses.get((index, 1)),
                 presses.get((index, 2)),
                 self.load_seconds,
+                its_own,
             )
             for index in indexes
         ]
@@ -1384,11 +1497,45 @@ class Tasting:
             copies_in_a_round=self.copies_in_a_round,
             over_the_limit=len(over),
             frames_not_looked_into=int(frames),
+            by_itself=by_itself,
         )
 
     def listed_says(self, index: int) -> str:
         """What the element at this place said when the page was listed."""
         return self.listed[index]["says"] if index < len(self.listed) else ""
+
+    async def what_the_page_does_by_itself(self) -> list[Tried]:
+        """One copy, filled and clocked, with nothing pressed at all.
+
+        A page that talks to itself was being reported against every button on
+        it: the honest one read "Reads /poll on this site, in the background,
+        7587 times". What this copy tries is the page's own doing, so it is taken
+        out of every button and said once.
+        """
+        copy = Copy(self.notes, self.url)
+        if not await copy.open(self.load_seconds):
+            await self.close_them([copy])
+            return []
+        await copy.until_there_are(len(self.listed), self.settle_seconds)
+        await copy.until_still(self.settle_seconds)
+        self.notes.only_lock_two.clear()
+        self._shut()
+        try:
+            copy.when = TYPING
+            copy.watching = True
+            try:
+                await copy.evaluate(FILL_SCRIPT)
+            except CdpError as exc:
+                log.debug("filling the control copy: %s", exc)
+            # Same as a press copy: a fetch an input event starts arrives a
+            # moment after the field holds the value.
+            await asyncio.sleep(TYPING_SECONDS)
+            copy.when = PRESS
+            await copy.run_the_clock()
+            by_itself = [_seen_once(one) for one in copy.tried]
+        finally:
+            await self.close_them([copy])
+        return [*by_itself, *_deduped(self.notes.only_lock_two)]
 
     async def _chosen(self, listing: Copy) -> int:
         """Which one element to taste, by its number or by its place in the page."""
@@ -1609,6 +1756,12 @@ def show(page: Page) -> None:
         )
 
     how_many = len(page.buttons)
+    if page.by_itself:
+        print("This page, with nothing pressed at all:")
+        for sentence in words.what_it_tried(page, page.url):
+            print(textwrap.fill(sentence, width=96, initial_indent="    ",
+                                subsequent_indent="    "))
+
     last = [
         f"{how_many} button{'' if how_many == 1 else 's'}",
         f"{page.not_tasted()} not tasted",

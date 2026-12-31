@@ -1048,11 +1048,17 @@ def test_what_the_typing_itself_tries_is_held_and_written_down(tmp_path):
         server.shutdown()
 
     assert loads_only(counter, "good") == [], "the typing got out"
-    button = page.buttons[0]
-    typed = [one for one in button.tried if one.when == TYPING]
-    assert typed, f"the typing was not written down: {button.tried}"
+
+    # The control copy is filled too, so what the filling sets off is the same on
+    # every button: it is written down once, as the page's own doing, rather than
+    # repeated against each of them.
+    typed = [one for one in page.by_itself if one.when == TYPING]
+    assert typed, f"the typing was not written down: {page.by_itself}"
     assert any("/hit/typed-read" in one.address for one in typed), typed
-    assert "While the fields were filled:" in words.for_a_person(button, page.url)
+    assert "While the fields were filled:" in " ".join(
+        words.what_it_tried(page, page.url)
+    )
+    assert any(field.kind == "your data" for one in typed for field in one.fields), typed
 
 
 def test_what_a_page_sends_as_it_is_closed_is_held_and_written_down(tmp_path):
@@ -1448,3 +1454,56 @@ def test_one_element_by_a_place_that_crosses_a_shadow_root(hidden):
 
 def test_nothing_from_the_hidden_page_reached_a_server(hidden):
     assert loads_only(hidden["counter"], "good", "/inner") == [], "a hidden button paid"
+
+
+# ---------------------------------------------------------------------------
+# a page that talks by itself
+# ---------------------------------------------------------------------------
+
+
+def test_what_a_page_does_by_itself_is_said_once_and_not_against_a_button(tmp_path, capsys):
+    """Measured: the honest button read
+
+        Reads /poll on this site, in the background, 7587 times
+
+    and with a changing value in the address both buttons came back "not sure,
+    it tried more than 50 different things", with a sentence 50 sentences long.
+    """
+    from door.taste import show
+
+    counter = Counter()
+    server, site = serving(counter, "good", lambda _: new_pages.talking_page())
+    started = time.monotonic()
+    try:
+        page = taste_it(tmp_path, site)
+    finally:
+        server.shutdown()
+    took = time.monotonic() - started
+
+    # A poll that fires while a copy is still loading is a read of the page's own
+    # site, which the normal rule allows - that is what loading a copy is. What
+    # must not arrive is anything from behind the shut door.
+    assert loads_only(counter, "good", "/poll") == []
+    assert [path for _, _, path in counter.by_tag("good") if path.startswith("/honest")] == []
+
+    # The polling is the page's own doing, said once.
+    polling = [one for one in page.by_itself if "/poll" in one.address]
+    assert polling, page.by_itself
+    assert len(polling) == 1, "requests of one shape belong on one line"
+    assert polling[0].times > 1, polling
+
+    # And it is out of the button, which keeps only what the press did.
+    button = page.buttons[0]
+    assert button.result == TASTED, button.why
+    assert [one.address.rsplit("/", 1)[1] for one in button.tried] == ["honest"], button.tried
+    said = words.for_a_person(button, page.url)
+    assert "/poll" not in said
+    assert said.count(".") <= 3, said
+
+    show(page)
+    printed = capsys.readouterr().out
+    assert "This page, with nothing pressed at all:" in printed
+    assert '"/poll"' in printed
+
+    # It used to take 41 to 50 seconds for two buttons.
+    assert took < 40, f"a talking page took {took:.0f} s"

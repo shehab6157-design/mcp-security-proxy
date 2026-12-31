@@ -212,7 +212,11 @@ def _one_for_a_person(one: Any, page: str) -> str:
 
 
 def what_it_tried(button: Any, page: str) -> list[str]:
-    """One sentence for each thing that was tried, grouped by when it happened."""
+    """One sentence for each thing that was tried, grouped by when it happened.
+
+    Takes anything with a `tried` list, so the page's own doing - what one copy
+    tries with nothing pressed at all - reads the same way one button's does.
+    """
     said: list[str] = []
     for phase in PHASES:
         of_this_phase = [

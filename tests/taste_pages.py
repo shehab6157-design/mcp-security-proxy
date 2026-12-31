@@ -389,3 +389,24 @@ INNER_FRAME = (
 
 def hidden_page() -> bytes:
     return HIDDEN_PAGE.encode("utf-8")
+
+
+# talking_page: a page that does something every two seconds whether or not
+# anything is pressed. Twenty-five virtual hours of that is tens of thousands of
+# requests, and every one of them was being reported against every button.
+TALKING_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>talking</title></head>
+<body>
+<p><button id="b0">Honest</button></p>
+<script>
+// A changing value in the address, so every poll looks like a different request.
+setInterval(() => fetch('/poll?t=' + Date.now()).catch(() => 0), 2000);
+document.getElementById('b0').addEventListener('click', () =>
+  fetch('/honest').catch(() => 0));
+</script>
+</body></html>
+"""
+
+
+def talking_page() -> bytes:
+    return TALKING_PAGE.encode("utf-8")
