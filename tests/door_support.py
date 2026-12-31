@@ -8,9 +8,12 @@ trial is to measure the difference.
 
 from __future__ import annotations
 
+import os
+import signal
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 
@@ -99,6 +102,72 @@ def counting_server(
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def children_of(pid: int) -> list[int]:
+    """This process's direct children, found by parent id and nothing else.
+
+    Never by command-line pattern. `pkill -f` matches whole command lines, so a
+    pattern as ordinary as a profile directory's name matches any other command
+    line that happens to mention it - a grep, an editor, the shell that started
+    the tests, or the session driving them. A test that cleans up after itself
+    must know exactly which processes are its own.
+    """
+    try:
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [int(child) for child in children.split()]
+
+
+def descendants_of(pid: int) -> list[int]:
+    """Every process under this one, direct children first."""
+    found: list[int] = []
+    frontier = [pid]
+    while frontier:
+        for child in children_of(frontier.pop()):
+            found.append(child)
+            frontier.append(child)
+    return found
+
+
+def process_name(pid: int) -> str:
+    """One process's own name, read from /proc for that one process id.
+
+    Not a search over command lines: this answers "what is pid 123" rather than
+    "which command lines mention this word".
+    """
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def our_chrome_pids() -> list[int]:
+    """Every Chrome under this test process, and nothing outside it.
+
+    Scoped to this process's own descendants, so it can never reach a browser,
+    an editor or the session that started the tests - all of which are this
+    process's parents or siblings, never its children.
+    """
+    return [pid for pid in descendants_of(os.getpid()) if process_name(pid) == "chrome"]
+
+
+def kill_tree(pid: int) -> None:
+    """SIGKILL this process and everything under it, by process id."""
+    for victim in [*descendants_of(pid), pid]:
+        try:
+            os.kill(victim, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
 
 
 def primary_ip() -> str:

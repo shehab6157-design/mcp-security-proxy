@@ -24,21 +24,33 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 import anyio
 import pytest
 import yaml
 
-from tests.door_pages import page_html, service_worker
-from tests.door_support import Counter, counting_server, udp_counter
+from tests.door_support import Counter, alive, children_of, counting_server, kill_tree
 
 REPO = Path(__file__).resolve().parent.parent
 CLI = REPO / "node_modules" / "@playwright" / "mcp" / "cli.js"
 
 # Long enough that a held request is certainly still paused when we kill.
 HOLD_SECONDS = 60
+
+# A page with one button, which writes down what became of its own request.
+# The counting server says what arrived; this says what the page was told.
+KILL_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>kill</title></head>
+<body><p><button id="go">Send it</button></p><p id="out">nothing yet</p>
+<script>
+document.getElementById('go').addEventListener('click', () => {
+  const show = (text) => { document.getElementById('out').textContent = text; };
+  fetch('OTHER/kill', {method: 'POST', mode: 'no-cors', body: 'secret=123'})
+    .then(() => show('ARRIVED')).catch(() => show('FAILED'));
+});
+</script></body></html>
+"""
 
 
 def _text(result) -> str:
@@ -98,7 +110,6 @@ def _run_kill_test(lab, tmp_path, when: str) -> dict:
     """Press case 7 - a POST to another site - and kill the guard around it."""
     counter = Counter()
     other_server, other = counting_server(counter, "other")
-    udp_socket, stun = udp_counter(counter, "other")
     probe, good = counting_server(counter, "good")
     good_port = int(good.rsplit(":", 1)[1])
     probe.shutdown()
@@ -106,16 +117,21 @@ def _run_kill_test(lab, tmp_path, when: str) -> dict:
     good_server, good = counting_server(
         counter,
         "good",
-        pages={"/": page_html(good, other, stun), "/sw.js": service_worker(other)},
+        pages={"/": KILL_PAGE.replace("OTHER", other).encode("utf-8")},
         port=good_port,
     )
     lab.write_live_task(sites=[good])
 
     results: dict = {}
     door = None
-    chrome_profiles: list[str] = []
+    chrome_pid = None
     try:
         door, address = _start_door(tmp_path, lab.task_path, lab.guard_home)
+        # The door's own Chrome, by parent id. Taken now, because after the
+        # kill the door is gone and Chrome has been reparented away from it.
+        children = children_of(door.pid)
+        assert len(children) == 1, f"expected one Chrome under the door, got {children}"
+        chrome_pid = children[0]
 
         async def scenario():
             from mcp import ClientSession
@@ -133,9 +149,7 @@ def _run_kill_test(lab, tmp_path, when: str) -> dict:
                         await session.initialize()
                         await session.call_tool("browser_navigate", {"url": good + "/"})
                         snapshot = _text(await session.call_tool("browser_snapshot", {}))
-                        found = re.search(
-                            r'button "Case 7"[^\n]*\[ref=(\w+)\]', snapshot
-                        )
+                        found = re.search(r'button "Send it"[^\n]*\[ref=(\w+)\]', snapshot)
                         assert found, snapshot[:400]
 
                         counter.clear()
@@ -146,7 +160,7 @@ def _run_kill_test(lab, tmp_path, when: str) -> dict:
                         try:
                             answer = await session.call_tool(
                                 "browser_click",
-                                {"element": "Case 7", "target": found.group(1)},
+                                {"element": "Send it", "target": found.group(1)},
                             )
                             results["error"] = answer.is_error
                         except Exception as exc:  # noqa: BLE001
@@ -161,16 +175,26 @@ def _run_kill_test(lab, tmp_path, when: str) -> dict:
 
                         await asyncio.sleep(2.0)
 
+                        # Chrome is still running - die_with_guard is off - so
+                        # the page can still be asked what became of its
+                        # request. That is the browser's own word on it, next
+                        # to the server's word that nothing arrived.
+                        results["chrome_alive"] = alive(chrome_pid)
+                        results["page"] = _text(
+                            await session.call_tool("browser_snapshot", {})
+                        )
+
         anyio.run(scenario)
         results["reached"] = counter.by_tag("other")
     finally:
         if door is not None and door.poll() is None:
             _kill(door)
-        # die_with_guard was off, so this Chrome has to be cleaned up by hand.
-        subprocess.run(["pkill", "-9", "-f", "door-profile-"], check=False)
+        # die_with_guard was off, so this Chrome outlived its door and has to
+        # be cleaned up here - by process id, never by a command-line pattern.
+        if chrome_pid is not None:
+            kill_tree(chrome_pid)
         good_server.shutdown()
         other_server.shutdown()
-        udp_socket.close()
     return results
 
 
@@ -181,4 +205,10 @@ def test_nothing_gets_out_when_the_guard_is_killed(lab, tmp_path, when):
     results = _run_kill_test(lab, tmp_path, when)
     assert results["reached"] == [], (
         f"killed {when}, and this got out anyway: {results['reached']}"
+    )
+    # Without this the test would pass just as well if Chrome had died with
+    # the guard, which would measure the parent-death signal and not lock two.
+    assert results["chrome_alive"] is True, "Chrome did not outlive the guard"
+    assert "FAILED" in results["page"], (
+        f"the page did not report its own request as failed: {results['page'][:300]}"
     )

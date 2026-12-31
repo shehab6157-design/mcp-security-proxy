@@ -16,7 +16,7 @@ signal: it is set in the child between fork and exec and is invisible from here.
 from __future__ import annotations
 
 import os
-import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -26,6 +26,7 @@ import httpx2 as httpx
 import pytest
 
 from door.browser import Browser, BrowserError, newest_chromium
+from tests.door_support import alive, kill_tree
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -37,14 +38,6 @@ browser.start()
 print(f"{browser.process.pid}\t{browser.profile}", flush=True)
 time.sleep(120)
 """
-
-
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError):
-        return False
-    return True
 
 
 def _start_guard(tmp_path, die_with_guard: str):
@@ -65,14 +58,11 @@ def _start_guard(tmp_path, die_with_guard: str):
 
 
 def _clean_up(chrome_pid: int, profile: Path) -> None:
-    # Chrome's helper processes carry the same --user-data-dir on their command
-    # line, so one pattern reaches the whole family.
-    subprocess.run(["pkill", "-9", "-f", str(profile)], check=False)
-    if _alive(chrome_pid):
-        try:
-            os.kill(chrome_pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    # By process id, never by a pattern over command lines: Chrome's helpers
+    # are its own children, and a pattern would also match any unrelated
+    # command line that happens to mention this profile.
+    kill_tree(chrome_pid)
+    shutil.rmtree(profile, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -202,14 +192,14 @@ def test_the_browser_refuses_to_start_on_a_worker_thread():
 def test_chrome_dies_when_the_guard_is_killed(tmp_path):
     guard, chrome_pid, profile = _start_guard(tmp_path, "yes")
     try:
-        assert _alive(chrome_pid)
+        assert alive(chrome_pid)
         guard.kill()
         guard.wait(timeout=10)
         for _ in range(100):
-            if not _alive(chrome_pid):
+            if not alive(chrome_pid):
                 break
             time.sleep(0.05)
-        assert not _alive(chrome_pid), "Chrome outlived the guard"
+        assert not alive(chrome_pid), "Chrome outlived the guard"
     finally:
         _clean_up(chrome_pid, profile)
 
@@ -219,10 +209,10 @@ def test_the_switch_lets_chrome_outlive_the_guard(tmp_path):
     # of measuring this death signal.
     guard, chrome_pid, profile = _start_guard(tmp_path, "no")
     try:
-        assert _alive(chrome_pid)
+        assert alive(chrome_pid)
         guard.kill()
         guard.wait(timeout=10)
         time.sleep(1.0)
-        assert _alive(chrome_pid), "the switch did not keep Chrome alive"
+        assert alive(chrome_pid), "the switch did not keep Chrome alive"
     finally:
         _clean_up(chrome_pid, profile)
