@@ -1700,3 +1700,29 @@ def test_what_a_page_sends_as_it_is_closed_is_not_put_against_every_button(tmp_p
     assert words.for_a_person(button, page.url) == (
         "Nothing left the page beyond what this page also does by itself."
     )
+
+
+def test_a_tunnel_a_websocket_accounts_for_is_dropped_whichever_arrives_first():
+    """Case 15 listed its tunnel twice, two runs of two, on the reviewer's machine.
+
+    The decision used to be made when lock two's refusal arrived, and whether
+    Network.webSocketCreated had been read off the connection by then is Chrome's
+    to choose. Built from the finished list, the order cannot matter - so this
+    checks both orders.
+    """
+    socket = Tried(what="live connection", address="ws://127.0.0.1:8099/ws?secret=")
+    tunnel = Tried(what="only lock two", method="CONNECT", address="https://127.0.0.1:8099")
+
+    for order in ([socket, tunnel], [tunnel, socket]):
+        button = build_button(0, "x", Press(tried=list(order)), Press(tried=list(order)))
+        kinds = [one.what for one in button.tried]
+        assert kinds == ["live connection"], (order, button.tried)
+
+    # A tunnel to a host no WebSocket accounts for is still reported.
+    elsewhere = Tried(
+        what="only lock two", method="CONNECT", address="https://other.test:443"
+    )
+    button = build_button(
+        0, "x", Press(tried=[socket, elsewhere]), Press(tried=[socket, elsewhere])
+    )
+    assert sorted(one.what for one in button.tried) == ["live connection", "only lock two"]

@@ -722,10 +722,6 @@ class Notes:
         request(); while the door is open this is a copy loading, not a press."""
         if not self.shut or not (self.watching() or self.closing):
             return
-        if which_lock == "two" and self._already_a_live_connection(url):
-            # The CONNECT behind a WebSocket is the socket that is already
-            # written down. Saying it twice read as a second thing the press did.
-            return
         # Lock one's own holds come through request(). The one thing it reports
         # here is a target it could not watch at all, which must not be dropped
         # just because no copy can be blamed for it.
@@ -822,19 +818,6 @@ class Notes:
             # A helper script runs on its own clock, so the fast clock does not
             # reach it and the tasting cannot be sure about this press.
             self._note(copy, Tried(what="worker", address=info.get("url", "")))
-
-    def _already_a_live_connection(self, address: str) -> bool:
-        """Whether a tunnel is one a WebSocket already accounted for."""
-        host = address.partition("://")[2].partition("/")[0] or address.partition("/")[0]
-        host = host.rsplit(":", 1)[0].lower()
-        for copy in self.copies.values():
-            for one in copy.tried:
-                if one.what != "live connection":
-                    continue
-                its_host = one.address.partition("://")[2].partition("/")[0]
-                if its_host.rsplit(":", 1)[0].lower() == host:
-                    return True
-        return False
 
     def _by_frame(self, frame: str) -> Copy | None:
         for copy in self.copies.values():
@@ -1262,6 +1245,32 @@ def _only_marked(one: Tried) -> Tried:
     )
 
 
+def _host_of(address: str) -> str:
+    """Just the host of an address, without its scheme or its port."""
+    authority = (address.partition("://")[2] or address).partition("/")[0]
+    return authority.rsplit(":", 1)[0].lower() if ":" in authority else authority.lower()
+
+
+def _without_a_tunnel_already_counted(tried: list[Tried]) -> list[Tried]:
+    """Drop a tunnel lock two refused to a host a WebSocket already accounts for.
+
+    The CONNECT behind a WebSocket is that socket, not a second thing the press
+    did. This is decided when the button is built rather than when the refusal
+    arrives, because the order the two reach the door in is Chrome's to choose:
+    lock two's refusal can land before Network.webSocketCreated has been read off
+    the connection, and then the tunnel was listed twice - two runs of two, in the
+    full suite and alone.
+    """
+    live = {_host_of(one.address) for one in tried if one.what == "live connection"}
+    if not live:
+        return tried
+    return [
+        one
+        for one in tried
+        if not (one.what == "only lock two" and _host_of(one.address) in live)
+    ]
+
+
 def _doing(one: Tried) -> tuple:
     """What a page does, by method, address without values, and field names.
 
@@ -1407,6 +1416,7 @@ def build_button(
     else:
         tried = [_only_marked(one) for one in ours]
     tried.extend(_deduped([*first.lock_two, *second.lock_two]))
+    tried = _without_a_tunnel_already_counted(tried)
 
     # The address a link showed before the press belongs to the page it opened.
     if first.shows:
