@@ -106,6 +106,17 @@ class Lab:
         write_task_lock(task, self.task_path)
         return task
 
+    def write_live_task(self, *, sites: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+        """A task lock the real clock accepts, not the pinned one.
+
+        self.now is pinned to 21:00 so nothing here depends on the hour the
+        suite runs at. Anything that reads the real clock instead - the proxy
+        in another process, proxy/server.py's safe_decide, the door - needs a
+        lock created now, or the suite starts failing the day after the pinned
+        hour went by.
+        """
+        return self.write_task(sites=sites, created=datetime.now(timezone.utc), **kwargs)
+
     def write_policy(self, policy: dict[str, Any] | None = None) -> None:
         self.policy_path.write_text(
             yaml.safe_dump(policy if policy is not None else POLICY), encoding="utf-8"

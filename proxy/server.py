@@ -11,6 +11,13 @@ reason it was stopped and answered with an MCP error; the downstream server
 never sees it. A call the gate wants a person to confirm waits on the local
 Approve / Deny page (proxy/approval.py) and is blocked if nobody answers.
 
+With door: true in the config, the door in door/ is opened before anything
+else and the browser's address is put into the downstream arguments in place of
+{browser}. If the door cannot open, the downstream tool is not started at all:
+a browser tool handed no address starts its own browser, outside the door,
+which is the one thing the door exists to prevent. Such a proxy then lists no
+tools and blocks every call it is given, with the reason.
+
 stdout belongs to the MCP stdio transport. Nothing here may print to it -
 logging goes to stderr, and the approval page is configured not to write to
 stdout at all.
@@ -40,6 +47,7 @@ from mcp.server.stdio import stdio_server
 
 from detector.baseline import BASELINE_PATH
 from detector.suppression import KNOWN_JOBS_PATH
+from door.door import door_for, held_summary
 from proxy import gate
 from proxy.addresses import APPROVAL_PORT
 from proxy.approval import TIMEOUT_SECONDS, ApprovalServer
@@ -98,6 +106,26 @@ def safe_decide(
         )
 
 
+def with_held(
+    result: types.CallToolResult | types.InputRequiredResult, held: list
+) -> types.CallToolResult | types.InputRequiredResult:
+    """Add one line about requests the door held during this call.
+
+    The method, the site and the reason only. The path, the query and the body
+    are the page's own words, and the agent is being told about a request it
+    did not know it was making - that is a fact about the door, not content
+    from a site.
+    """
+    line = held_summary(held)
+    if not line or not isinstance(result, types.CallToolResult):
+        return result
+    # A copy rather than a new result: everything else the downstream server
+    # said, including its meta, belongs to it and is passed on untouched.
+    return result.model_copy(
+        update={"content": [*result.content, types.TextContent(type="text", text=line)]}
+    )
+
+
 async def run_proxy(config: dict[str, Any]) -> None:
     agent_id = config["agent_id"]
     downstream_cfg = config["downstream"]
@@ -116,29 +144,62 @@ async def run_proxy(config: dict[str, Any]) -> None:
         timeout_seconds=float(config.get("approval_timeout_seconds", TIMEOUT_SECONDS)),
     )
 
-    downstream_params = StdioServerParameters(
-        command=downstream_cfg["command"],
-        args=downstream_cfg.get("args", []),
-        env=downstream_cfg.get("env"),
-    )
+    # The door, once it is open. Held in a list because handle_call_tool is
+    # defined before lifespan runs and has to see whatever lifespan put here.
+    door_holder: list[Any] = [None]
+
+    def door_trouble() -> str | None:
+        """The reason this proxy may forward nothing, or None if it may."""
+        if not config.get("door"):
+            return None
+        the_door = door_holder[0]
+        if the_door is None:
+            return "door: the door never opened"
+        if the_door.error:
+            return f"door: {the_door.error}"
+        return None
 
     @asynccontextmanager
     async def lifespan(_server: Server[ClientSession]):
-        log.info(
-            "starting downstream server: %s %s",
-            downstream_cfg["command"],
-            " ".join(downstream_cfg.get("args", [])),
-        )
-        async with stdio_client(downstream_params) as (down_read, down_write):
-            async with ClientSession(down_read, down_write) as session:
-                await session.initialize()
-                log.info("downstream server initialized")
-                yield session
+        async with door_for(config) as the_door:
+            door_holder[0] = the_door
+            if the_door is not None and the_door.error:
+                # No downstream server at all. With no browser address the
+                # Playwright tool would start its own browser, outside the
+                # door, and the agent would be worse off than with no proxy.
+                log.error(
+                    "the downstream server was not started: %s - this proxy "
+                    "lists no tools and blocks every call",
+                    the_door.error,
+                )
+                yield None
+                return
+
+            args = list(downstream_cfg.get("args", []))
+            if the_door is not None:
+                args = [one.replace("{browser}", the_door.cdp_address) for one in args]
+            params = StdioServerParameters(
+                command=downstream_cfg["command"],
+                args=args,
+                env=downstream_cfg.get("env"),
+            )
+
+            log.info(
+                "starting downstream server: %s %s", downstream_cfg["command"], " ".join(args)
+            )
+            async with stdio_client(params) as (down_read, down_write):
+                async with ClientSession(down_read, down_write) as session:
+                    await session.initialize()
+                    log.info("downstream server initialized")
+                    yield session
 
     async def handle_list_tools(
         ctx: ServerRequestContext[ClientSession, Any],
         params: types.PaginatedRequestParams | None,
     ) -> types.ListToolsResult:
+        if ctx.lifespan_context is None:
+            log.warning("no tools are offered: %s", door_trouble())
+            return types.ListToolsResult(tools=[])
         return await ctx.lifespan_context.list_tools(params=params)
 
     async def handle_call_tool(
@@ -174,26 +235,34 @@ async def run_proxy(config: dict[str, Any]) -> None:
                 policy_path=policy_path,
             )
 
-        decision = safe_decide(
-            agent_id,
-            params.name,
-            arguments,
-            payload_size=size,
-            task_path=task_path,
-            policy_path=policy_path,
-            baseline_path=baseline_path,
-            known_jobs_path=known_jobs_path,
-        )
-        decided_by = "gate"
-
-        if decision.action == gate.ASK:
-            decision, decided_by = await approvals.ask(
-                agent_id=agent_id,
-                tool_name=params.name,
-                arguments=arguments,
-                reason=decision.reason,
-                recheck=recheck_blocks,
+        broken = door_trouble()
+        if broken is not None:
+            # Every call of this proxy, whatever the tool is called. A proxy
+            # whose door is gone has nothing it may forward, and a name that
+            # does not start with browser_ is no evidence that it is harmless.
+            decision = gate.Decision(gate.BLOCK, broken)
+            decided_by = "door"
+        else:
+            decision = safe_decide(
+                agent_id,
+                params.name,
+                arguments,
+                payload_size=size,
+                task_path=task_path,
+                policy_path=policy_path,
+                baseline_path=baseline_path,
+                known_jobs_path=known_jobs_path,
             )
+            decided_by = "gate"
+
+            if decision.action == gate.ASK:
+                decision, decided_by = await approvals.ask(
+                    agent_id=agent_id,
+                    tool_name=params.name,
+                    arguments=arguments,
+                    reason=decision.reason,
+                    recheck=recheck_blocks,
+                )
 
         entry = audit_log.append(
             agent_id=agent_id,
@@ -225,9 +294,16 @@ async def run_proxy(config: dict[str, Any]) -> None:
                 is_error=True,
             )
 
-        result = await ctx.lifespan_context.call_tool(params.name, arguments)
+        the_door = door_holder[0]
+        if the_door is not None:
+            the_door.start_call()
+        try:
+            result = await ctx.lifespan_context.call_tool(params.name, arguments)
+        finally:
+            held = the_door.end_call() if the_door is not None else []
+
         if isinstance(result, (types.CallToolResult, types.InputRequiredResult)):
-            return result
+            return with_held(result, held)
         raise RuntimeError(
             f"unexpected downstream result type for tool {params.name!r}: {type(result)!r}"
         )
@@ -250,11 +326,11 @@ async def run_proxy(config: dict[str, Any]) -> None:
         else:
             # Deliberately not the address itself: this log is written on every
             # start, and the whole point of the secret path is that it is not
-            # written down anywhere an agent might read. tools/lock_task.py
+            # written down anywhere an agent might read. tools.lock_task
             # prints it to the human who ran it.
             log.info(
                 "approval page ready on 127.0.0.1:%d - its address is printed by "
-                "tools/lock_task.py",
+                "python -m tools.lock_task",
                 approvals.port,
             )
 

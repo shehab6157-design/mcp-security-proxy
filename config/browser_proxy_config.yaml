@@ -12,9 +12,33 @@
 
 agent_id: browser-agent
 
+# The door in door/ is the only way out of this browser. With door: true the
+# proxy opens it before the downstream tool and puts the browser's address into
+# the arguments below in place of {browser}. If the door cannot open, the
+# downstream tool is not started at all, this proxy lists no tools, and every
+# call it is given is blocked with the reason.
+door: true
+
+browser:
+  # This VM has apparmor_restrict_unprivileged_userns = 1, so the Chrome
+  # sandbox cannot start here at all. With this true the door starts Chrome
+  # with --no-sandbox and warns on stderr. Open nothing but your own test
+  # pages with a browser started that way.
+  allow_no_sandbox: true
+  # Both test-only. die_with_guard: false drops the parent-death signal, so the
+  # kill tests can measure lock two instead of measuring that signal.
+  # hold_seconds leaves a held request paused for that long before answering
+  # it, which is how a test gets a request that is really waiting.
+  die_with_guard: true
+  hold_seconds: 0
+
 downstream:
   command: node_modules/.bin/playwright-mcp
   args:
-    - --headless
+    # Never --headless: that makes the Playwright tool start a browser of its
+    # own, outside the door. --cdp-endpoint makes it connect to the door's.
+    - --cdp-endpoint
+    - "{browser}"
 
 log_path: logs/calls.jsonl
+door_log_path: logs/door.jsonl

@@ -950,6 +950,7 @@ def _proxy_env(lab, **extra: str) -> dict[str, str]:
 
 def test_a_blocked_call_never_reaches_the_downstream_server(lab):
     """The proxy's own log says what it decided. This says what arrived."""
+    lab.write_live_task()  # the proxy is another process; it reads the real clock
     spy_log = lab.root / "spy.txt"
     calls_log = lab.root / "calls.jsonl"
     env = _proxy_env(lab, SPY_LOG=str(spy_log))
@@ -1014,7 +1015,8 @@ def test_every_line_on_stdout_is_a_json_rpc_message(lab):
     """
     from mcp.types import LATEST_PROTOCOL_VERSION
 
-    lab.write_task(may_pay=True)  # so checkout reaches the approval page
+    # Live, not pinned: this proxy is another process and reads the real clock.
+    lab.write_live_task(may_pay=True)  # so checkout reaches the approval page
     config_path = _proxy_config(
         lab,
         downstream_module="proxy.mock_downstream_server",
@@ -1246,6 +1248,7 @@ def test_safe_decide_passes_a_normal_answer_through(lab):
 
     all_hours = lab.root / "all_hours_baseline.json"
     all_hours.write_text(json.dumps(demo_baseline()), encoding="utf-8")
+    lab.write_live_task()
 
     decision = server.safe_decide(
         "dev-test-agent",

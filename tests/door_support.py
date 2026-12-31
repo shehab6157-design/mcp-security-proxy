@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import socket
 import threading
-from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -117,13 +116,8 @@ def tcp_echo_server() -> tuple[socket.socket, int]:
 
 
 def live_task(lab, sites: list[str]) -> None:
-    """A task lock the door can really use.
-
-    The lab fixture's clock is pinned to 21:00 so the gate tests do not depend
-    on the hour. The door runs in a real process and reads the real clock, so
-    its lock has to be created now, whatever the hour.
-    """
-    lab.write_task(sites=sites, created=datetime.now(timezone.utc), hours=4)
+    """A task lock the door can really use: see Lab.write_live_task."""
+    lab.write_live_task(sites=sites)
 
 
 def door_config(lab, **extra: Any) -> dict[str, Any]:
