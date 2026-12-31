@@ -8,10 +8,13 @@ trial is to measure the difference.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import signal
 import socket
+import ssl
 import threading
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -44,11 +47,14 @@ def counting_server(
     port: int = 0,
     redirects: dict[str, str] | None = None,
     kinds: dict[str, str] | None = None,
+    certificate: tuple[Path, Path] | None = None,
+    host: str = "127.0.0.1",
 ) -> tuple[ThreadingHTTPServer, str]:
-    """An http server on a free port that writes down everything it is asked.
+    """A server on a free port that writes down everything it is asked.
 
     pages maps a path to the body to answer with; anything else answers 'ok'.
     redirects maps a path to a 302 location, kinds a path to a content type.
+    With a certificate it serves https, and the address it returns says so.
     """
     bodies = pages or {}
     moved = redirects or {}
@@ -99,9 +105,16 @@ def counting_server(
         def log_message(self, *args: Any) -> None:
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    scheme = "http"
+    if certificate is not None:
+        chain, key = certificate
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(chain), str(key))
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, f"http://127.0.0.1:{server.server_address[1]}"
+    return server, f"{scheme}://{host}:{server.server_address[1]}"
 
 
 def children_of(pid: int) -> list[int]:
@@ -234,6 +247,85 @@ def tcp_echo_server() -> tuple[socket.socket, int]:
 
     threading.Thread(target=serve, daemon=True).start()
     return listener, listener.getsockname()[1]
+
+
+def wss_counter(
+    counter: Counter, tag: str, certificate: tuple[Path, Path], host: str = "localhost"
+) -> str:
+    """A wss server on a free port that writes down every message it is sent.
+
+    Its own asyncio loop in its own thread, so it can sit beside a test that
+    runs the door on the main loop.
+    """
+    import asyncio
+
+    chain, key = certificate
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(chain), str(key))
+    ready = threading.Event()
+    where: dict[str, int] = {}
+
+    async def handle(connection: Any) -> None:
+        async for message in connection:
+            counter.add(tag, "WSS", str(message))
+
+    async def run() -> None:
+        from websockets.asyncio.server import serve
+
+        async with serve(handle, host, 0, ssl=context) as server:
+            where["port"] = server.sockets[0].getsockname()[1]
+            ready.set()
+            await asyncio.Future()
+
+    threading.Thread(target=lambda: asyncio.run(run()), daemon=True).start()
+    assert ready.wait(20), "the wss server never came up"
+    return f"{host}:{where['port']}"
+
+
+def self_signed_certificate(directory: Path, host: str = "localhost") -> tuple[Path, Path]:
+    """A certificate for one local host name, so a test can serve https.
+
+    Chrome is given --ignore-certificate-errors anyway, through a wrapper the
+    test writes; this exists so the server has something to present at all.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+    # A fixed, long-past validity window, because the clock here is the real
+    # one and a test must not depend on what day it is.
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(start)
+        .not_valid_after(start + timedelta(days=36500))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.DNSName(host), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+
+    chain_path = directory / "certificate.pem"
+    key_path = directory / "certificate.key"
+    chain_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    return chain_path, key_path
 
 
 def live_task(lab, sites: list[str]) -> None:
