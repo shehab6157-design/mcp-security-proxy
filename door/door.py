@@ -99,7 +99,10 @@ class Door:
         self.held: list[Held] = []
         self.held_count = 0
 
+        # error keeps the detail, for the proxy log. opened is what tells the
+        # two apart: a door that never opened, and one that broke later.
         self.error: str | None = None
+        self.opened = False
         self.browser: Browser | None = None
         self.outlet = Outlet(
             tickets=self.tickets, read_lock=self.read_lock, on_held=self._write_held
@@ -170,6 +173,7 @@ class Door:
                 await self._first_tab.wait()
         except TimeoutError:
             raise RuntimeError("the first tab never came up with Fetch enabled") from None
+        self.opened = True
         log.info("the door is open on %s", self.browser.cdp_address)
 
     async def close(self) -> None:

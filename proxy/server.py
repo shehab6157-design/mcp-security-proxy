@@ -149,14 +149,21 @@ async def run_proxy(config: dict[str, Any]) -> None:
     door_holder: list[Any] = [None]
 
     def door_trouble() -> str | None:
-        """The reason this proxy may forward nothing, or None if it may."""
+        """The reason this proxy may forward nothing, or None if it may.
+
+        Deliberately two fixed sentences. The detail behind them is a Python
+        exception carrying local paths - "No such file or directory:
+        /home/..." - and the agent is the one party that has no business
+        learning the layout of this machine from a refusal. It goes in the
+        proxy log instead, where the person running this can read it.
+        """
         if not config.get("door"):
             return None
         the_door = door_holder[0]
         if the_door is None:
-            return "door: the door never opened"
+            return "door: the door could not open"
         if the_door.error:
-            return f"door: {the_door.error}"
+            return "door: the door broke" if the_door.opened else "door: the door could not open"
         return None
 
     @asynccontextmanager
@@ -263,6 +270,14 @@ async def run_proxy(config: dict[str, Any]) -> None:
                     reason=decision.reason,
                     recheck=recheck_blocks,
                 )
+                # A person can take a minute on the approval page, and the door
+                # can break inside that minute. Approve is not the last word
+                # about the gate's rules, and it is not the last word here.
+                if decision.action != gate.BLOCK:
+                    broken = door_trouble()
+                    if broken is not None:
+                        decision = gate.Decision(gate.BLOCK, broken)
+                        decided_by = "door"
 
         entry = audit_log.append(
             agent_id=agent_id,
