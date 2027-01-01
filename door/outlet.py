@@ -58,6 +58,10 @@ HOP_BY_HOP = frozenset(
     }
 )
 
+# What is stripped from a request being sent on inside a tunnel: hop-by-hop, but
+# not the header that frames the body.
+FRAMING_IS_NOT_HOP_BY_HOP = HOP_BY_HOP - {"transfer-encoding"}
+
 READ_SIZE = 65536
 
 # How long close() waits for the connections it has just closed. In Python 3.12
@@ -567,10 +571,14 @@ class Outlet:
 
     async def _once_to_the_site(self, talking, reader, writer, request, upstream) -> str:
         """One attempt. 'done', 'stale' if nothing was answered, or 'broken'."""
+        # transfer-encoding is hop-by-hop, and lock two is the next hop - but it
+        # is also the only thing that says how the body is framed, and h11 will
+        # not send a body it has no framing for. Measured: a chunked request body
+        # came back as nothing at all with it stripped.
         headers = [
             (name.decode("ascii"), value.decode("latin-1"))
             for name, value in request.headers
-            if name.decode("ascii").lower() not in HOP_BY_HOP
+            if name.decode("ascii").lower() not in FRAMING_IS_NOT_HOP_BY_HOP
         ]
         answered = False
         try:

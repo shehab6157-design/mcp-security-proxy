@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import h11
 import pytest
 
 import door.outlet as the_outlet
@@ -29,7 +30,7 @@ from door.taste import Copy, Notes, tasting_door
 from door.tickets import address_inside_a_tunnel, request_key
 from proxy.addresses import normalize_origin
 from proxy.task_lock import build_task, ensure_keys, write_task_lock
-from tests.door_support import chrome_with_the_test_certificate, self_signed_certificate
+from tests.door_support import a_certificate_chain, chrome_with_the_test_certificate
 
 BROWSER = {"browser": {"allow_no_sandbox": True}}
 
@@ -201,8 +202,13 @@ def a_page_that_fetches(shapes: list[str]) -> bytes:
 def press_the_shapes(tmp: Path, host: str, shapes: list[str]) -> dict:
     """Load one page that fetches every shape, through the door, and watch both locks."""
     before = os.environ.get("CHROME")
+    before_testing = os.environ.get("DOOR_TESTING")
     os.environ["CHROME"] = str(chrome_with_the_test_certificate(tmp))
-    certificate = self_signed_certificate(tmp, host if ":" not in host else "localhost")
+    os.environ["DOOR_TESTING"] = "1"
+    # A chain its own CA signs, because lock two reads inside the tunnel now and
+    # checks the site the way a browser would.
+    chain, key, authority = a_certificate_chain(tmp, host)
+    certificate = (chain, key)
     wire: list = []
     minted: list = []
     tunnels: list = []
@@ -230,7 +236,10 @@ def press_the_shapes(tmp: Path, host: str, shapes: list[str]) -> dict:
 
             async def run():
                 notes = Notes()
-                config = {**BROWSER, "task_path": str(tmp / "task.yaml")}
+                config = {
+                    "browser": {**BROWSER["browser"], "extra_ca_file": str(authority)},
+                    "task_path": str(tmp / "task.yaml"),
+                }
                 async with tasting_door(config, notes) as door:
                     assert not door.error, door.error
                     copy = Copy(notes, site + "/")
@@ -246,6 +255,10 @@ def press_the_shapes(tmp: Path, host: str, shapes: list[str]) -> dict:
             os.environ.pop("CHROME", None)
         else:
             os.environ["CHROME"] = before
+        if before_testing is None:
+            os.environ.pop("DOOR_TESTING", None)
+        else:
+            os.environ["DOOR_TESTING"] = before_testing
     return {
         "site": site,
         "loaded": loaded,
@@ -394,3 +407,358 @@ def test_the_spki_hash_is_of_the_key_in_the_guard_home(tmp_path):
         )
         assert spki_hash(key) == base64.b64encode(hashlib.sha256(der).digest()).decode()
         assert spki_hash(key) == spki_hash(door_tls_key())
+
+
+# ---------------------------------------------------------------------------
+# inside a tunnel, with a plain TLS client and no browser at all
+# ---------------------------------------------------------------------------
+#
+# Hand-written HTTP is where this kind of code goes wrong, so these drive the
+# outlet directly: a CONNECT, a TLS handshake, and then requests of the awkward
+# shapes, with the site counting what really arrived.
+
+
+class ALock:
+    """The smallest thing read_lock has to return."""
+
+    def __init__(self, *sites: str):
+        self.sites = tuple(sites)
+
+
+def a_site(certificate, host: str, arrived: list, answers: dict):
+    """An https server that answers from a table and writes down what it got."""
+    guard = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _read_the_body(self) -> bytes:
+            length = self.headers.get("content-length")
+            if length:
+                return self.rfile.read(int(length))
+            if (self.headers.get("transfer-encoding") or "").lower() == "chunked":
+                body = b""
+                while True:
+                    size = int(self.rfile.readline().split(b";")[0] or b"0", 16)
+                    if size == 0:
+                        self.rfile.readline()
+                        return body
+                    body += self.rfile.read(size)
+                    self.rfile.readline()
+            return b""
+
+        def _answer(self) -> None:
+            body = self._read_the_body()
+            with guard:
+                arrived.append((self.command, self.path, body))
+            how = answers.get(self.path, ("plain", b"ok"))
+            kind, what = how[0], how[1]
+            if kind == "no length":
+                # Ends when the site closes, which is the shape with no length.
+                self.send_response(200)
+                self.send_header("content-type", "text/plain")
+                self.send_header("connection", "close")
+                self.end_headers()
+                self.wfile.write(what)
+                self.close_connection = True
+                return
+            if kind == "empty":
+                self.send_response(int(what))
+                self.send_header("content-length", "0")
+                self.end_headers()
+                return
+            if kind == "informational":
+                self.wfile.write(b"HTTP/1.1 103 Early Hints\r\n\r\n")
+                self.wfile.flush()
+            self.send_response(200)
+            self.send_header("content-type", "text/plain")
+            self.send_header("content-length", str(len(what)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(what)
+
+        do_GET = _answer
+        do_HEAD = _answer
+        do_POST = _answer
+        do_PUT = _answer
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer((host, 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(certificate[0]), str(certificate[1]))
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1]
+
+
+async def read_one_answer(reader, talking) -> tuple[int, bytes, list]:
+    """One whole answer off a stream, with h11 doing the reading."""
+    body = b""
+    status = 0
+    informational = []
+    while True:
+        event = talking.next_event()
+        if event is h11.PAUSED:
+            return status, body, informational
+        if event is h11.NEED_DATA:
+            more = await reader.read(65536)
+            talking.receive_data(more)
+            if not more:
+                if status:
+                    return status, body, informational
+                return 0, body, informational
+            continue
+        if isinstance(event, h11.InformationalResponse):
+            informational.append(event.status_code)
+            continue
+        if isinstance(event, h11.Response):
+            status = event.status_code
+            continue
+        if isinstance(event, h11.Data):
+            body += bytes(event.data)
+            continue
+        return status, body, informational
+
+
+async def inside_a_tunnel(outlet_port: int, host: str, port: int, asking: list[dict]):
+    """CONNECT, speak TLS to lock two as the site, then send each request.
+
+    h11 drives this side too, rather than bytes written by hand: the point of the
+    exercise is whether the outlet's own h11 handling is right, and a client that
+    cheats would not find out.
+    """
+    reader, writer = await asyncio.open_connection("127.0.0.1", outlet_port)
+    writer.write(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+    await writer.drain()
+    head = await reader.readuntil(b"\r\n\r\n")
+    if not head.startswith(b"HTTP/1.1 200"):
+        writer.close()
+        return head, []
+
+    # The door's certificate is its own; what is measured here is the HTTP inside
+    # the tunnel, not this client's trust in it.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    context.set_alpn_protocols(["http/1.1"])
+    await writer.start_tls(context, server_hostname=host)
+
+    talking = h11.Connection(h11.CLIENT)
+    answers = []
+    for one in asking:
+        headers = [("host", f"{host}:{port}"), *one.get("headers", [])]
+        body = one.get("body")
+        if body is not None and not any(
+            name.lower() in ("content-length", "transfer-encoding") for name, _ in headers
+        ):
+            headers.append(("content-length", str(len(body))))
+        writer.write(
+            talking.send(
+                h11.Request(
+                    method=one.get("method", "GET"), target=one["target"], headers=headers
+                )
+            )
+        )
+        if body:
+            writer.write(talking.send(h11.Data(data=body)))
+        writer.write(talking.send(h11.EndOfMessage()))
+        await writer.drain()
+        answers.append(await read_one_answer(reader, talking))
+        if talking.our_state is h11.DONE and talking.their_state is h11.DONE:
+            talking.start_next_cycle()
+    writer.close()
+    return head, answers
+
+
+@contextmanager
+def an_outlet(tmp: Path, sites: tuple[str, ...], authority: Path | None):
+    """Lock two on its own, with certificates and a task lock, and no browser."""
+    from door.keys import Certificates, door_tls_key
+    from door.outlet import Outlet
+    from door.tickets import Tickets
+    from proxy.task_lock import DOOR_TLS_KEY_NAME, guard_home
+
+    with guard_home_only(tmp):
+        held: list = []
+        tickets = Tickets()
+        certificates = Certificates(door_tls_key(), guard_home() / DOOR_TLS_KEY_NAME)
+        outlet = Outlet(
+            tickets=tickets,
+            read_lock=lambda: (ALock(*sites), None),
+            on_held=lambda method, address, site, reason: held.append(
+                (method, address, reason)
+            ),
+            certificates=certificates,
+            extra_ca_file=str(authority) if authority else None,
+        )
+        try:
+            yield outlet, tickets, held
+        finally:
+            certificates.close()
+
+
+def run_inside(tmp: Path, asking: list[dict], answers: dict | None = None, **how):
+    """One site, one outlet, one tunnel, and a list of requests down it."""
+    host = how.get("host", "localhost")
+    chain, key, authority = a_certificate_chain(
+        tmp, host, expired=how.get("expired", False), named=how.get("named")
+    )
+    arrived: list = []
+    server, port = a_site((chain, key), host, arrived, answers or {})
+    site = f"https://{host}:{port}"
+    outcome: dict = {}
+    try:
+        with an_outlet(tmp, (site,), None if how.get("untrusted") else authority) as (
+            outlet,
+            tickets,
+            held,
+        ):
+
+            async def scenario():
+                where = await outlet.start()
+                for one in asking:
+                    if one.get("ticket", True):
+                        tickets.mint(
+                            one.get("method", "GET"),
+                            address_inside_a_tunnel(host, port, one["target"]),
+                        )
+                head, answered = await inside_a_tunnel(where, host, port, asking)
+                await outlet.close()
+                return head, answered
+
+            outcome["head"], outcome["answers"] = asyncio.run(scenario())
+            outcome["held"] = list(held)
+    finally:
+        server.shutdown()
+    outcome["arrived"] = arrived
+    outcome["site"] = site
+    return outcome
+
+
+def test_a_released_read_goes_through_a_tunnel_and_comes_back(tmp_path):
+    seen = run_inside(tmp_path, [{"target": "/ok"}], {"/ok": ("plain", b"a read")})
+    assert seen["answers"][0][0] == 200
+    assert seen["answers"][0][1] == b"a read"
+    assert [(method, path) for method, path, _ in seen["arrived"]] == [("GET", "/ok")]
+
+
+def test_a_request_with_no_ticket_is_refused_and_never_reaches_the_site(tmp_path):
+    seen = run_inside(tmp_path, [{"target": "/pay", "ticket": False}])
+    assert seen["answers"][0][0] == 403
+    assert seen["arrived"] == []
+    assert [(one[0], one[2]) for one in seen["held"]] == [
+        ("GET", "lock one never released it")
+    ]
+    # The log keeps the address; the agent is given the site and the reason.
+    assert seen["held"][0][1].endswith("/pay")
+
+
+def test_a_second_request_on_one_tunnel_needs_its_own_ticket(tmp_path):
+    """The risk several-requests-per-connection takes on.
+
+    One ticket is minted, two requests are sent down the same tunnel, and the
+    second must not ride through behind the first one's ticket.
+    """
+    seen = run_inside(
+        tmp_path,
+        [{"target": "/one"}, {"target": "/two", "ticket": False}],
+        {"/one": ("plain", b"first")},
+    )
+    assert seen["answers"][0][0] == 200
+    assert seen["answers"][1][0] == 403
+    assert [path for _, path, _ in seen["arrived"]] == ["/one"]
+
+
+def test_an_upgrade_inside_a_tunnel_is_refused_even_with_a_ticket(tmp_path):
+    """So that a ticket for an address can never become a WebSocket."""
+    seen = run_inside(
+        tmp_path,
+        [{"target": "/ws", "headers": [("upgrade", "websocket"), ("connection", "upgrade")]}],
+    )
+    assert seen["answers"][0][0] == 403
+    assert seen["arrived"] == []
+    assert seen["held"][0][2] == "an upgrade inside a tunnel is never released"
+
+
+@pytest.mark.parametrize(
+    "asking,answers,expected",
+    [
+        ({"target": "/body", "method": "POST", "body": b"amount=499"}, {}, b"amount=499"),
+        (
+            {
+                "target": "/chunked",
+                "method": "POST",
+                "body": b"amount=499",
+                "headers": [("transfer-encoding", "chunked")],
+            },
+            {},
+            b"amount=499",
+        ),
+        (
+            {
+                "target": "/expect",
+                "method": "POST",
+                "body": b"amount=499",
+                "headers": [("expect", "100-continue")],
+            },
+            {},
+            b"amount=499",
+        ),
+    ],
+)
+def test_a_request_body_reaches_the_site_whole(tmp_path, asking, answers, expected):
+    """A length, a chunked body, and one that waits to be told to continue."""
+    seen = run_inside(tmp_path, [asking], answers)
+    assert seen["answers"][0][0] == 200, seen["answers"]
+    assert [body for _, _, body in seen["arrived"]] == [expected]
+
+
+def test_a_head_a_204_and_a_304_come_back_with_no_body(tmp_path):
+    seen = run_inside(
+        tmp_path,
+        [{"target": "/h", "method": "HEAD"}, {"target": "/n"}, {"target": "/m"}],
+        {"/h": ("plain", b"not sent"), "/n": ("empty", b"204"), "/m": ("empty", b"304")},
+    )
+    assert [one[0] for one in seen["answers"]] == [200, 204, 304]
+    assert [one[1] for one in seen["answers"]] == [b"", b"", b""]
+
+
+def test_an_answer_with_no_length_comes_back_whole(tmp_path):
+    """It ends when the site closes, which is the shape with nothing to count."""
+    seen = run_inside(
+        tmp_path, [{"target": "/open"}], {"/open": ("no length", b"x" * 5000)}
+    )
+    assert seen["answers"][0][1] == b"x" * 5000
+
+
+def test_a_large_answer_comes_back_whole(tmp_path):
+    big = bytes(range(256)) * 20000
+    seen = run_inside(tmp_path, [{"target": "/big"}], {"/big": ("plain", big)})
+    assert seen["answers"][0][1] == big
+
+
+def test_an_informational_answer_before_the_real_one_is_not_mistaken_for_it(tmp_path):
+    seen = run_inside(
+        tmp_path, [{"target": "/early"}], {"/early": ("informational", b"the answer")}
+    )
+    assert seen["answers"][0][0] == 200
+    assert seen["answers"][0][1] == b"the answer"
+
+
+@pytest.mark.parametrize(
+    "how,reason",
+    [
+        ({"untrusted": True}, "the certificate is not trusted"),
+        ({"named": "somewhere.else"}, "the certificate is not for this host name"),
+        ({"expired": True}, "the certificate has expired or is not yet valid"),
+    ],
+)
+def test_a_site_whose_certificate_does_not_check_out_is_refused(tmp_path, how, reason):
+    """Checked the way a browser would, and refused with a reason from the fixed
+    list - never the library's words and never the site's."""
+    seen = run_inside(tmp_path, [{"target": "/ok"}], {}, **how)
+    assert seen["answers"][0][0] == 403, seen["answers"]
+    assert seen["arrived"] == []
+    assert [one[2] for one in seen["held"]] == [reason]
