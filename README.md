@@ -142,10 +142,10 @@ the agent's browser - started by door/browser.py and by nothing else
        ▼
 ┌──────────────────────────┐
 │ lock two: door/outlet.py │  The browser's only route out. No ticket,
-│                          │  403. For https only the host name is
-│ h11, one request per     │  visible, so a tunnel is judged by host and
-│ connection               │  port against the task lock, and never to 8700.
-└──────────────────────────┘
+│                          │  403. A tunnel is judged by host and port
+│ h11, and the end of      │  against the task lock, never to 8700 - and
+│ every allowed tunnel     │  then lock two IS the end of it: it speaks TLS
+└──────────────────────────┘  as that site and asks for a ticket inside.
        │
        ▼
   a site of the task
@@ -369,6 +369,45 @@ So of about 12.4 seconds, **1.9 could come off without losing anything measured*
 backstop (0.9) and about half the takedown window (1.0). Everything else is a wait that a
 finding depends on, and none of it has been shortened here.
 
+## What the door can read
+
+Lock two is the end of every https tunnel the task allows. That is what lets it ask for a
+ticket on https at all, and it is also the most invasive thing in this repository. It is
+written out here rather than left to be discovered.
+
+**What is read.** Every request and every answer between the agent's browser and a site the
+task names - addresses, cookies, headers, what is typed into a form, and the pages themselves -
+passes through the guard's memory unencrypted. To any other host nothing is read: a tunnel to
+a host the task does not name is refused before any handshake is offered, so lock two never
+sees a byte inside it. That includes Chrome's own update and telemetry traffic, which is
+refused the same way and never read.
+
+**What is kept.** One held line per refused request: the time, the agent, the method, the
+address with its values cut out, the reason, and which lock stopped it. Never a header value,
+never a `Cookie`, never an `Authorization`, never a body - not in a log, not in an error
+message. A released request has nothing written about it at all.
+
+**What is given up.** For the sites the task names, Chrome's own certificate check is replaced
+by lock two's. Lock two checks the host name, the chain and the dates against the system's
+trust store, with nothing turned off - and it does **not** check revocation or Certificate
+Transparency, which Chrome itself would. The padlock in that Chrome shows the door, not the
+site: the certificate it is looking at was made here, moments ago. A site whose real
+certificate does not check out is refused and the page does not load, with a reason from a
+fixed list and never a word the site chose.
+
+**The key.** One RSA key in `~/.agent-guard/door_tls_key`, mode 600, made on first use.
+Whoever can read that file can pose as any site **to this one Chrome, and to nothing else** -
+it is not in the system's trust store, nor any browser's, and one browser is told to accept it
+by a flag on its own command line, beside its own throwaway profile. It never leaves the
+machine. Delete it and a new one is made on the next start.
+
+**Who this is for.** The browser of your own agent, signed in to accounts that are yours, or
+whose owner has been told. It is not for a browser a person uses, and not for anyone who has
+not been told that the guard reads inside their TLS. If that is not the arrangement, do not
+run the door.
+
+Lock two listens on `127.0.0.1` only, and has since before any of this.
+
 ## Components
 
 | Package    | Role |
@@ -560,47 +599,36 @@ itself:
   3. Until then the door still lets this request out, and it is still tested as open in
   `tests/test_door_cases.py`. What changed is that it is no longer invisible.
 
-- **On an https site of the task, a WebSocket is the way out.** The earlier version of this
-  limit said an allowed https site was all-or-nothing, and that was wrong in the door's
-  favour and against it at once. Measured against a local https server, in
-  `tests/test_door_https.py`: lock one holds a `fetch` POST, a form POST, `sendBeacon` and
-  a worker's POST on https exactly as it does on http, and a `SIGKILL` while a POST waits
-  lets nothing out. Lock one watches the browser, not the wire, so TLS changes nothing
-  about what it can see.
+- **On an https site of the task, the way out is closed.** This limit used to read: a
+  WebSocket to the task's own https site gets out, because `Fetch` never sees one and lock two
+  judged a `CONNECT` by its host name and then piped bytes. Reads lock one could not see - a
+  prerender, a service worker's update check - reached that site the same way. And a window, a
+  tab or a browser context that closed itself got its last POST out: on 31 December one click
+  got two POSTs out to an https site of the task while `logs/door.jsonl` counted one of them as
+  held.
 
-  What does get out is a WebSocket to the task's own https site. `Fetch` never sees a
-  WebSocket, and over https lock two has no second chance: it judged one `CONNECT` by its
-  host name and port, and everything inside that tunnel is bytes it cannot read. So the
-  page opens a socket to its own site and sends what it likes; nothing is held and nothing
-  is written to `logs/door.jsonl` - it is not a request the door refused, it is a request
-  the door never saw. Reads lock one cannot see either, a prerender and a service worker's
-  update check, reach the task's own site the same way, because lock two cannot check a
-  ticket inside a tunnel.
+  Lock two is now the end of every tunnel the task allows: it presents a certificate for the
+  host, reads each request inside with `h11`, and lets it out only with a ticket lock one
+  minted for exactly that method and address. Measured, each beside its test in
+  `tests/test_door_https_inside.py` and `tests/test_door_https.py`: the WebSocket to the task's
+  own site is refused and written down with its address; and a prerender, a service worker's
+  update check, a window of the page's own site that posts and closes itself, and the page's own
+  `pagehide` beacon and `keepalive` fetch as its tab goes, reach the site not at all. The log
+  now has a method and a path to write about each, where every line it could write for https
+  before was a `CONNECT` and a host name.
 
-  A WebSocket to any *other* https site is still refused, by the host name in its
-  `CONNECT`. That is the half the door does hold.
+  See **What the door can read** above for what this costs.
 
-  Inside a tasting the whole thing is held, because a shut lock two refuses *every* tunnel
-  - to a site of the task as much as to any other - and closes the ones already open, so
-  Chrome cannot reuse the connection the page load opened.
-  `tests/test_door_taste.py::test_a_websocket_to_the_tasks_own_https_site_is_stopped_by_the_shut_door`
-  measures that: the socket is written down and the `wss` server receives nothing. That
-  says what a tasting can do, not what the agent's door does; for the agent's browser this
-  limit is open exactly as described above.
+- **HTTP/1.1 only inside a tunnel.** Lock two offers only `http/1.1` in ALPN, on both sides, so
+  a site that is HTTP/2-only is refused. HTTP/2 inside the tunnel would mean framing, streams
+  and HPACK - a parser written by hand, which is the one thing the http side has always avoided
+  by using `h11`. QUIC and HTTP/3 never arise: they are UDP, and the two WebRTC flags already
+  stop non-proxied UDP.
 
-- **A window that closes itself gets its last POST out, on https.** Measured on an https site
-  of the task: one click on a button that opens a window of the page's own site, which then
-  closes itself, got two POSTs out to that site - a `keepalive` fetch and a `pagehide` beacon -
-  and `logs/door.jsonl` counted only one of them as held. A tab or a browser context that is
-  closed lets its last POST out the same way: by the time the request is made the target is
-  gone, so lock one has nothing attached to pause, and lock two sees a tunnel to a host the
-  task allows and no more. On plain http all of it is held, because there lock two wants a
-  ticket for the method and the address and there is none.
-
-  This is the agent's own door, not the tasting - the tasting closes its copies behind a shut
-  door for exactly this reason, and `tests/test_door_taste.py` measures that nothing gets out
-  when it does. Closing it for the agent's door needs lock two to read inside https, which is
-  the next part, so it is written down here and deliberately not patched around.
+- **A WebSocket does not work behind the door at all.** Lock one cannot see one, so it never
+  mints a ticket for one, so lock two refuses every upgrade - on https now as on http. A site
+  that needs a WebSocket does not work behind the door. An upgrade is refused even when a
+  ticket exists for that same address, so a read can never be turned into a socket.
 
 - **A service worker makes a line on every later page load.** Once a site has registered
   one, Chrome re-fetches its script by itself whenever a page from that site loads, and
