@@ -349,6 +349,84 @@ def self_signed_certificate(directory: Path, host: str = "localhost") -> tuple[P
     return chain_path, key_path
 
 
+def a_certificate_chain(
+    directory: Path, host: str = "localhost", *, expired: bool = False, named: str | None = None
+) -> tuple[Path, Path, Path]:
+    """A small CA and one leaf signed by it. Returns (chain, key, ca).
+
+    A chain rather than one self-signed certificate, because lock two checks the
+    site's chain the way a browser does and a leaf cannot be its own trust
+    anchor: OpenSSL will not build a chain from a certificate that is not a CA.
+
+    `named` puts a different host in the leaf, for the wrong-name test; `expired`
+    dates it in the past.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    def write(path: Path, data: bytes) -> Path:
+        path.write_bytes(data)
+        return path
+
+    authority_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    authority_name = x509.Name(
+        [x509.NameAttribute(NameOID.COMMON_NAME, "a test certificate authority")]
+    )
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    authority = (
+        x509.CertificateBuilder()
+        .subject_name(authority_name)
+        .issuer_name(authority_name)
+        .public_key(authority_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(start)
+        .not_valid_after(start + timedelta(days=36500))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(authority_key, hashes.SHA256())
+    )
+
+    inside = named or host
+    try:
+        san = x509.IPAddress(ipaddress.ip_address(inside))
+    except ValueError:
+        san = x509.DNSName(inside)
+    leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    from_when = datetime(2019, 1, 1, tzinfo=timezone.utc) if expired else start
+    until = (
+        datetime(2019, 6, 1, tzinfo=timezone.utc) if expired else start + timedelta(days=36500)
+    )
+    leaf = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, inside[:60])]))
+        .issuer_name(authority_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(from_when)
+        .not_valid_after(until)
+        .add_extension(x509.SubjectAlternativeName([san]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(authority_key, hashes.SHA256())
+    )
+
+    chain = write(
+        directory / f"{inside}-chain.pem",
+        leaf.public_bytes(serialization.Encoding.PEM)
+        + authority.public_bytes(serialization.Encoding.PEM),
+    )
+    key = write(
+        directory / f"{inside}-leaf.key",
+        leaf_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        ),
+    )
+    ca = write(directory / "authority.pem", authority.public_bytes(serialization.Encoding.PEM))
+    return chain, key, ca
+
+
 def live_task(lab, sites: list[str]) -> None:
     """A task lock the door can really use: see Lab.write_live_task."""
     lab.write_live_task(sites=sites)

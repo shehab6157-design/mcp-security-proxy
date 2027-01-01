@@ -31,11 +31,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import h11
 
+from door.tickets import address_inside_a_tunnel
+from door.rule import READ_METHODS
 from proxy.addresses import APPROVAL_PORT, DEFAULT_PORTS, normalize_origin
 
 log = logging.getLogger("mcp_security_proxy.door")
@@ -63,6 +66,71 @@ READ_SIZE = 65536
 # server cared to hold it - measured, 120 seconds with load_seconds set to 6.
 CLOSE_SECONDS = 2.0
 
+# Why a request inside a tunnel was refused. A short fixed list, because a reason
+# is read by a person and an agent and must never be text a site chose.
+NO_TICKET = "lock one never released it"
+NOT_TRUSTED = "the certificate is not trusted"
+WRONG_NAME = "the certificate is not for this host name"
+BAD_DATES = "the certificate has expired or is not yet valid"
+NO_TLS = "the site would not start TLS"
+NO_KEY = "the browser did not accept the door's key"
+AN_UPGRADE = "an upgrade inside a tunnel is never released"
+TOO_EARLY = "bytes arrived before the tunnel was answered"
+
+# OpenSSL's verify codes for the two date failures. Everything else that fails
+# verification is "not trusted"; a name mismatch says so in its own words.
+DATE_CODES = (9, 10)
+
+
+# Returned when the exchange went through but the connection cannot be kept: the
+# inner connection lives on and the next released request opens a new one. None
+# means the inner connection is finished.
+KEEP_NOTHING = "keep nothing"
+
+
+class SiteRefused(Exception):
+    """The real site's certificate did not check out. Carries a fixed reason."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass
+class Upstream:
+    """One TLS connection to a real site, kept for a tunnel's life."""
+
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    talking: h11.Connection = field(
+        default_factory=lambda: h11.Connection(h11.CLIENT)
+    )
+
+    def usable(self) -> bool:
+        return (
+            self.talking.our_state is h11.IDLE
+            and self.talking.their_state is h11.IDLE
+            and not self.writer.is_closing()
+        )
+
+    def ready_again(self) -> bool:
+        """Put h11 back to IDLE after a finished exchange, if it can go.
+
+        Without this the connection looks unusable after its first request and a
+        fresh one is opened for every single request - measured, 41 handshakes
+        to the site instead of 7, and a page that took 1.26 s took 3.08.
+        """
+        if self.talking.our_state is h11.DONE and self.talking.their_state is h11.DONE:
+            self.talking.start_next_cycle()
+            return self.usable()
+        return False
+
+    def close(self) -> None:
+        try:
+            self.writer.close()
+        except (ConnectionError, OSError, RuntimeError):
+            pass
+
 
 @dataclass(frozen=True)
 class Held:
@@ -81,8 +149,16 @@ class Outlet:
         read_lock: Callable[[], tuple[object, str | None]],
         on_held: Callable[[str, str, str, str], None],
         host: str = "127.0.0.1",
+        certificates=None,
+        extra_ca_file: str | None = None,
     ):
         self.tickets = tickets
+        # What lock two presents as each site, so it can be the end of a tunnel.
+        # None means it still only pipes bytes, as it did before.
+        self.certificates = certificates
+        # A CA file for the tests' own servers. door/door.py refuses to pass it
+        # unless DOOR_TESTING=1.
+        self.extra_ca_file = extra_ca_file
         self.read_lock = read_lock
         self.on_held = on_held
         self.host = host
@@ -276,6 +352,27 @@ class Outlet:
             await self._refuse(connection, writer)
             return
 
+        if self.certificates is not None:
+            # Nothing is opened to the site here. Inside the tunnel a connection
+            # is made at the first RELEASED request, so a tunnel that carries
+            # only refused requests never touches the site at all.
+            writer.write(
+                connection.send(
+                    h11.Response(
+                        status_code=200, headers=[], reason=b"Connection Established"
+                    )
+                )
+            )
+            await writer.drain()
+            trailing, _ = connection.trailing_data
+            if trailing:
+                # start_tls cannot take bytes that have already arrived, and
+                # guessing what they were is not an option.
+                self._held("CONNECT", site, TOO_EARLY)
+                return
+            await self._inside(reader, writer, host, port, site)
+            return
+
         try:
             upstream_reader, upstream_writer = await asyncio.open_connection(
                 self._dialable(host), port
@@ -309,6 +406,202 @@ class Outlet:
         finally:
             self._tunnels.discard(both_ends)
         upstream_writer.close()
+
+    # -- inside a tunnel ----------------------------------------------------
+
+    def _as_the_site(self, host: str) -> ssl.SSLContext:
+        """What lock two presents to Chrome: a certificate for the host it asked for."""
+        chain, key_path = self.certificates.files_for(host)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(chain), str(key_path))
+        # HTTP/1.1 only, on both sides. h11 is the whole reason the http side is
+        # trustworthy and there is no intention of hand-writing HTTP/2 framing.
+        context.set_alpn_protocols(["http/1.1"])
+        return context
+
+    def _checking_the_site(self) -> ssl.SSLContext:
+        """A browser's own check, with nothing turned off."""
+        context = ssl.create_default_context()
+        if self.extra_ca_file:
+            context.load_verify_locations(cafile=self.extra_ca_file)
+        context.set_alpn_protocols(["http/1.1"])
+        return context
+
+    @staticmethod
+    def _why_the_site_was_refused(exc: Exception) -> str:
+        """One of the fixed reasons. Never the library's words, never the site's."""
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            if exc.verify_code in DATE_CODES:
+                return BAD_DATES
+            if "hostname mismatch" in str(exc.verify_message or "").lower():
+                return WRONG_NAME
+            if "Hostname mismatch" in str(exc):
+                return WRONG_NAME
+            return NOT_TRUSTED
+        return NO_TLS
+
+    async def _to_the_site(self, host: str, port: int) -> Upstream:
+        """One verified TLS connection to the real site."""
+        try:
+            reader, writer = await asyncio.open_connection(
+                self._dialable(host), port, ssl=self._checking_the_site(),
+                server_hostname=self._dialable(host),
+            )
+        except ssl.SSLError as exc:
+            raise SiteRefused(self._why_the_site_was_refused(exc)) from None
+        except (OSError, asyncio.TimeoutError):
+            raise SiteRefused(NO_TLS) from None
+        return Upstream(reader=reader, writer=writer)
+
+    @staticmethod
+    def _asks_for_an_upgrade(request: h11.Request) -> bool:
+        for name, value in request.headers:
+            if name.decode("ascii").lower() == "upgrade":
+                return True
+        return False
+
+    @staticmethod
+    def _expects_to_continue(request: h11.Request) -> bool:
+        for name, value in request.headers:
+            if name.decode("ascii").lower() == "expect":
+                return b"100-continue" in value.lower()
+        return False
+
+    async def _inside(self, reader, writer, host: str, port: int, site: str) -> None:
+        """Read each request inside the tunnel, and let out only what has a ticket.
+
+        Several requests may share one connection, each spending a ticket of its
+        own. Chrome puts five or six requests on a tunnel - measured, 41 requests
+        over 7 tunnels - and closing after each would turn that into 41
+        handshakes. What matters is that a ticket is checked for EVERY request,
+        which the loop does directly; closing the connection is how the http side
+        guarantees that, not the property itself.
+
+        After a refusal the connection is closed without the body being read.
+        """
+        try:
+            await writer.start_tls(self._as_the_site(host))
+        except (ssl.SSLError, OSError) as exc:
+            # A Chrome that stopped honouring the flag would otherwise look like
+            # a page that mysteriously will not load.
+            self._held("CONNECT", site, NO_KEY)
+            log.warning("the browser did not accept the door's key: %s", type(exc).__name__)
+            return
+
+        talking = h11.Connection(h11.SERVER)
+        upstream: Upstream | None = None
+        try:
+            while True:
+                request = await self._read_request(talking, reader)
+                if request is None:
+                    return
+                method = request.method.decode("ascii")
+                target = request.target.decode("ascii", "replace")
+                address = address_inside_a_tunnel(host, port, target)
+
+                if method == "CONNECT" or self._asks_for_an_upgrade(request):
+                    # A ticket for this address must never be able to become a
+                    # WebSocket.
+                    self._held(method, address, AN_UPGRADE)
+                    await self._refuse(talking, writer)
+                    return
+
+                if not self.tickets.spend(method, address):
+                    self._held(method, address, NO_TICKET)
+                    await self._refuse(talking, writer)
+                    return
+
+                fresh = False
+                if upstream is not None and not upstream.usable():
+                    upstream.close()
+                    upstream = None
+                if upstream is None:
+                    try:
+                        upstream = await self._to_the_site(host, port)
+                        fresh = True
+                    except SiteRefused as refused:
+                        self._held(method, address, refused.reason)
+                        await self._refuse(talking, writer)
+                        return
+
+                kept = await self._through_the_tunnel(
+                    talking, reader, writer, request, upstream, host, port, method, fresh
+                )
+                if kept is None:
+                    return
+                upstream = None if kept is KEEP_NOTHING else kept
+                if (
+                    talking.our_state is h11.DONE
+                    and talking.their_state is h11.DONE
+                ):
+                    talking.start_next_cycle()
+                else:
+                    return
+        finally:
+            if upstream is not None:
+                upstream.close()
+
+    async def _once_to_the_site(self, talking, reader, writer, request, upstream) -> str:
+        """One attempt. 'done', 'stale' if nothing was answered, or 'broken'."""
+        headers = [
+            (name.decode("ascii"), value.decode("latin-1"))
+            for name, value in request.headers
+            if name.decode("ascii").lower() not in HOP_BY_HOP
+        ]
+        answered = False
+        try:
+            upstream.writer.write(
+                upstream.talking.send(
+                    h11.Request(method=request.method, target=request.target, headers=headers)
+                )
+            )
+            await self._relay_body(talking, reader, upstream.talking, upstream.writer)
+            await upstream.writer.drain()
+            answered = await self._relay_answer(
+                upstream.talking, upstream.reader, talking, writer, keep_open=True
+            )
+            return "done" if answered else "stale"
+        except (h11.ProtocolError, ConnectionError, OSError) as exc:
+            log.debug("inside a tunnel: %s", type(exc).__name__)
+            return "broken" if answered else "stale"
+
+    async def _through_the_tunnel(
+        self, talking, reader, writer, request, upstream, host, port, method, fresh
+    ) -> Upstream | None:
+        """Send one released request on. Returns the connection to keep, or None.
+
+        A request goes to the real site at most once. If a connection that was
+        already open turns out to have gone stale - nothing answered on it - a
+        READ may be sent again on a new one, because a read has no body to send
+        twice. Anything else fails rather than risk arriving twice.
+        """
+        if self._expects_to_continue(request):
+            # h11 hands over no body until the expectation is answered, and the
+            # site cannot answer it without the request, so lock two does.
+            writer.write(talking.send(h11.InformationalResponse(status_code=100, headers=[])))
+            await writer.drain()
+
+        how = await self._once_to_the_site(talking, reader, writer, request, upstream)
+        if how == "done":
+            # Kept for the rest of this tunnel's life when it can be; a site that
+            # closed after answering simply means the next request opens one.
+            return upstream if upstream.ready_again() else KEEP_NOTHING
+
+        may_try_again = (
+            how == "stale" and not fresh and method.upper() in READ_METHODS
+        )
+        upstream.close()
+        if not may_try_again:
+            return None
+        try:
+            again = await self._to_the_site(host, port)
+        except SiteRefused:
+            return None
+        how = await self._once_to_the_site(talking, reader, writer, request, again)
+        if how != "done":
+            again.close()
+            return None
+        return again if again.ready_again() else KEEP_NOTHING
 
     async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -388,7 +681,10 @@ class Outlet:
             break
         upstream_writer.write(upstream.send(h11.EndOfMessage()))
 
-    async def _relay_answer(self, upstream, upstream_reader, connection, writer) -> None:
+    async def _relay_answer(
+        self, upstream, upstream_reader, connection, writer, keep_open: bool = False
+    ) -> bool:
+        """Bring one answer back. Returns whether a response was sent at all."""
         sent_response = False
         while True:
             event = upstream.next_event()
@@ -410,7 +706,9 @@ class Outlet:
                     connection.send(
                         h11.Response(
                             status_code=event.status_code,
-                            headers=[*headers, ("connection", "close")],
+                            headers=(
+                                headers if keep_open else [*headers, ("connection", "close")]
+                            ),
                             reason=event.reason,
                         )
                     )
@@ -425,3 +723,4 @@ class Outlet:
         if sent_response:
             writer.write(connection.send(h11.EndOfMessage()))
         await writer.drain()
+        return sent_response

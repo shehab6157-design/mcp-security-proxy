@@ -43,12 +43,19 @@ from websockets.asyncio.client import connect
 
 from door import rule
 from door.browser import Browser
-from door.keys import door_tls_key, spki_hash
+from door.keys import Certificates, door_tls_key, spki_hash
 from door.held_log import HeldLog
 from door.outlet import Held, Outlet
 from door.tickets import Tickets
 from proxy.addresses import normalize_origin
-from proxy.task_lock import TASK_LOCK_PATH, TaskLock, TaskLockError, load_task_lock
+from proxy.task_lock import (
+    DOOR_TLS_KEY_NAME,
+    TASK_LOCK_PATH,
+    TaskLock,
+    TaskLockError,
+    guard_home,
+    load_task_lock,
+)
 
 log = logging.getLogger("mcp_security_proxy.door")
 
@@ -109,16 +116,22 @@ class Door:
         # person meant it.
         self.die_with_guard = bool(browser_config.get("die_with_guard", True))
         self.hold_seconds = float(browser_config.get("hold_seconds", 0))
+        # The third one: a CA file lock two will trust for the sites it checks,
+        # so the tests can serve https from their own certificates. In a real run
+        # it is a way to make the door trust something a person did not, which is
+        # why it needs DOOR_TESTING=1 like the other two.
+        self.extra_ca_file = browser_config.get("extra_ca_file") or None
         if os.environ.get("DOOR_TESTING") != "1" and (
-            not self.die_with_guard or self.hold_seconds
+            not self.die_with_guard or self.hold_seconds or self.extra_ca_file
         ):
             print(
-                "WARNING: die_with_guard and hold_seconds are for the tests only, and "
-                "were ignored. Set DOOR_TESTING=1 if you meant them.",
+                "WARNING: die_with_guard, hold_seconds and extra_ca_file are for the "
+                "tests only, and were ignored. Set DOOR_TESTING=1 if you meant them.",
                 file=sys.stderr,
             )
             self.die_with_guard = True
             self.hold_seconds = 0.0
+            self.extra_ca_file = None
 
         # A tasting writes one line per button to logs/taste.jsonl instead. Its
         # held requests are the measurement, and there are hundreds per page.
@@ -137,8 +150,14 @@ class Door:
         self.error: str | None = None
         self.opened = False
         self.browser: Browser | None = None
+        # What lock two presents as each site, so it can read inside a tunnel.
+        # Made in start(), because it touches the guard home.
+        self.certificates: Certificates | None = None
         self.outlet = Outlet(
-            tickets=self.tickets, read_lock=self.read_lock, on_held=self._write_held
+            tickets=self.tickets,
+            read_lock=self.read_lock,
+            on_held=self._write_held,
+            extra_ca_file=self.extra_ca_file,
         )
 
         self._socket = None
@@ -198,11 +217,15 @@ class Door:
 
         # Started here, on the main thread, and nowhere else: the parent-death
         # signal follows the thread that forked.
+        key = door_tls_key()
+        self.certificates = Certificates(key, guard_home() / DOOR_TLS_KEY_NAME)
+        self.outlet.certificates = self.certificates
+
         self.browser = Browser(
             outlet_port=port,
             allow_no_sandbox=self.allow_no_sandbox,
             die_with_guard=self.die_with_guard,
-            accept_key_hash=spki_hash(door_tls_key()),
+            accept_key_hash=spki_hash(key),
         )
         self.browser.start()
 
@@ -237,6 +260,9 @@ class Door:
             self.browser.close()
             self.browser = None
         await self.outlet.close()
+        if self.certificates is not None:
+            self.certificates.close()
+            self.certificates = None
 
     # -- the CDP connection --------------------------------------------------
 

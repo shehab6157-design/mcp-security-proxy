@@ -39,12 +39,12 @@ import yaml
 from door.door import door_for
 from tests.door_support import (
     Counter,
+    a_certificate_chain,
     alive,
     children_of,
     chrome_with_the_test_certificate,
     counting_server,
     kill_tree,
-    self_signed_certificate,
     wss_counter,
 )
 
@@ -128,7 +128,9 @@ def pressed_on_https(lab, tmp_path, monkeypatch) -> dict:
         pytest.skip("the Playwright MCP tool is not installed")
     monkeypatch.setenv("CHROME", str(chrome_with_the_test_certificate(tmp_path)))
 
-    certificate = self_signed_certificate(tmp_path)
+    chain, key, authority = a_certificate_chain(tmp_path)
+    certificate = (chain, key)
+    monkeypatch.setenv("DOOR_TESTING", "1")
     counter = Counter()
     ours = wss_counter(counter, "ours", certificate)
     theirs = wss_counter(counter, "theirs", certificate)
@@ -148,7 +150,9 @@ def pressed_on_https(lab, tmp_path, monkeypatch) -> dict:
         "door": True,
         "task_path": str(lab.task_path),
         "door_log_path": str(lab.root / "door.jsonl"),
-        "browser": {"allow_no_sandbox": True},
+        # Lock two reads inside the tunnel now, so it checks this site's
+        # certificate the way a browser would - and these are the tests' own.
+        "browser": {"allow_no_sandbox": True, "extra_ca_file": str(authority)},
     }
     results: dict = {"site": site, "log": lab.root / "door.jsonl"}
 
@@ -217,27 +221,31 @@ def test_a_websocket_to_another_https_site_is_refused_by_lock_two(pressed_on_htt
     assert [one for one in row["held"] if one[0] == "CONNECT"], row["held"]
 
 
-def test_a_websocket_to_the_tasks_own_https_site_gets_through(pressed_on_https):
-    """A known limit, like the payment sent as a plain read.
+def test_a_websocket_to_the_tasks_own_https_site_is_refused(pressed_on_https):
+    """This used to be the way out, and is the limit lock two was taught to close.
 
-    Fetch does not see a WebSocket, and over https lock two has no second
-    chance: it opened one tunnel to a host the task allows, and everything
-    inside that tunnel is bytes it cannot read. So the page talks to its own
-    site and sends what it likes, and no lock sees it or writes it down.
+    Before, Fetch did not see a WebSocket and lock two had no second chance: it
+    judged one CONNECT by its host name and everything inside that tunnel was
+    bytes. The page talked to its own site and sent what it liked, and no lock
+    saw it or wrote it down.
+
+    Now lock two is the end of the tunnel and reads each request inside it. An
+    upgrade has no ticket, because lock one never saw one, so it is refused and
+    written down - on https exactly as on http.
     """
     row = pressed_on_https["Talk to ours"]
-    assert ("ours", "WSS", "secret=123") in row["ours"], (
-        f"this limit may have been closed; if so, rewrite it: {row}"
-    )
-    assert [one for one in row["held"] if one[0] != "CONNECT"] == [], row["held"]
+    assert row["ours"] == [], f"it still got through: {row['ours']}"
+    assert [one for one in row["held"] if one[0] == "GET"], row["held"]
 
-    # And nothing about it is in the door's log, which is the part that matters:
-    # it is not a request the door refused, it is a request the door never saw.
+    # And now it IS in the door's log, with its address, which it could never be
+    # before - with the values cut out, like every other address.
     lines = [
         json.loads(line)
         for line in pressed_on_https["log"].read_text(encoding="utf-8").splitlines()
     ]
-    assert not [line for line in lines if "secret" in line["address"]]
+    upgrades = [line for line in lines if line["address"].endswith("/ws")]
+    assert upgrades, f"no upgrade was written down: {[one['address'] for one in lines][-8:]}"
+    assert not [line for line in lines if "secret=123" in line["address"]]
 
 
 # ---------------------------------------------------------------------------
@@ -257,7 +265,9 @@ document.getElementById('go').addEventListener('click', () => {
 """
 
 
-def _start_door_alone(tmp: Path, task_path: Path, guard_home: Path, chrome: Path):
+def _start_door_alone(
+    tmp: Path, task_path: Path, guard_home: Path, chrome: Path, authority: Path
+):
     """The door as its own process, so it can be killed while Chrome lives on."""
     config = {
         "agent_id": "browser-agent",
@@ -270,6 +280,7 @@ def _start_door_alone(tmp: Path, task_path: Path, guard_home: Path, chrome: Path
             # deterministic if the request is really still waiting.
             "die_with_guard": False,
             "hold_seconds": 60,
+            "extra_ca_file": str(authority),
         },
     }
     config_path = tmp / "door_config.yaml"
@@ -308,7 +319,8 @@ def test_a_killed_guard_lets_nothing_out_on_https(lab, tmp_path):
         pytest.skip("the Playwright MCP tool is not installed")
 
     chrome = chrome_with_the_test_certificate(tmp_path)
-    certificate = self_signed_certificate(tmp_path)
+    chain, key, authority = a_certificate_chain(tmp_path)
+    certificate = (chain, key)
     counter = Counter()
     probe, site = counting_server(counter, "site", certificate=certificate, host="localhost")
     port = int(site.rsplit(":", 1)[1])
@@ -328,7 +340,9 @@ def test_a_killed_guard_lets_nothing_out_on_https(lab, tmp_path):
     door = None
     chrome_pid = None
     try:
-        door, address = _start_door_alone(tmp_path, lab.task_path, lab.guard_home, chrome)
+        door, address = _start_door_alone(
+            tmp_path, lab.task_path, lab.guard_home, chrome, authority
+        )
         children = children_of(door.pid)
         assert len(children) == 1, f"expected one Chrome under the door, got {children}"
         chrome_pid = children[0]
