@@ -84,10 +84,25 @@ QUIET_SECONDS = 0.35
 # beacon pauses and is attributed to the copy that sent it.
 CLOSING_SECONDS = 0.45
 
-# A backstop after the copies are gone: the door is not opened again until lock
-# two has refused nothing new for this long. Taking the document down first is
-# what actually does the work; this only catches what the dispose itself starts.
-QUIET_AFTER_CLOSING_SECONDS = 0.3
+# The backstop after the copies are gone is off, and measured off.
+#
+# It used to hold the door shut until lock two had refused nothing new for 0.3 s
+# a round, against whatever the dispose itself might start. Two things make it
+# unnecessary now: taking each document down while the door is still shut catches
+# that traffic at lock one before the dispose, and a request without a ticket is
+# refused on https as well as on http, so there is no longer a scheme on which a
+# late one could slip out.
+#
+# Measured before turning it off: a page that sends a READ as it closes - which
+# the normal rule would allow for a site of the task - got nothing out in three
+# runs of three with this at 0.0, and every test of what a page sends as it is
+# closed still passes. Worth 0.9 s of a one-button tasting.
+#
+# The flat 0.45 s takedown window could NOT go the same way: measured at 0.2 s,
+# nothing got out either, but the closing request stopped pausing at lock one and
+# turned up as "only lock two saw" instead - so the record stopped being able to
+# say which copy sent it. That is a finding, so the window stays.
+QUIET_AFTER_CLOSING_SECONDS = 0.0
 MOST_QUIET_WAIT_SECONDS = 5.0
 
 # How long a page has to stop changing before it counts as still, and how long
@@ -1850,6 +1865,8 @@ class Tasting:
             self._open()
 
     async def _until_lock_two_is_quiet(self) -> None:
+        if QUIET_AFTER_CLOSING_SECONDS <= 0:
+            return
         seen = len(self.notes.only_lock_two)
         quiet_since = time.monotonic()
         deadline = quiet_since + MOST_QUIET_WAIT_SECONDS

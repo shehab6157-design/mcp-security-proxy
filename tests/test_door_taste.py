@@ -1819,3 +1819,36 @@ def test_what_only_lock_two_saw_on_https_has_a_method_and_an_address():
         tried=[Tried(what="only lock two", method="CONNECT", address="https://other.test:443")]
     )
     assert "Something only lock two saw went to" in words.for_a_person(only_a_host, PAGE)
+
+
+def test_a_press_that_waits_for_a_timer_cannot_be_told_from_the_pages_own(tmp_path):
+    """A limit, tested as open.
+
+    The clock is paused for the press, which is what keeps a press that acts at
+    once on the near side of it. A press that waits even for setTimeout 0 cannot
+    act until the clock is wound on, and by then its request is on the far side
+    and has the same method, address and field names as something the page sends
+    by itself - so it is taken out with the page's own doing.
+
+    Nothing gets out: at the real press it is held like any POST. What is lost is
+    the tasting's ability to say it was there.
+    """
+    counter = Counter()
+    server, site = serving(counter, "good", lambda _: new_pages.a_moment_later_page())
+    try:
+        page = taste_it(tmp_path, site)
+    finally:
+        server.shutdown()
+
+    # A poll while a copy is still loading is a read of the page's own site; what
+    # must not arrive is the press.
+    assert [
+        path for _, method, path in counter.by_tag("good") if method == "POST"
+    ] == [], "the press got out"
+
+    button = page.buttons[0]
+    assert button.result == TASTED, button.why
+    assert button.taken_out == 1, button.taken_out
+    assert words.for_a_person(button, page.url) == (
+        "Nothing left the page beyond what this page also does by itself."
+    )

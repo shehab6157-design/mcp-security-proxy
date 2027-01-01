@@ -351,10 +351,10 @@ page, one control, and two presses - at the default round size.
 | Wait | Times | Seconds | Could it be shorter? |
 | --- | --- | --- | --- |
 | waiting for the page to stop drawing | 4 | 5.1 | **No.** 3.5 s of it is the one listing copy waiting out a button drawn after the load event; the other three wait about 0.5 s each for stillness. Shortening either loses the late-drawn button. |
-| taking each document down, and disposing of it | 4 | 2.0 | **Half of it.** The 0.45 s window is flat; waiting only until the copy has gone quiet would keep the `pagehide` finding and cost about half as much. |
+| taking each document down, and disposing of it | 4 | 2.0 | **No, measured.** Tried at 0.2 s: nothing got out either, but the closing request stopped pausing at lock one and turned up as "only lock two saw" instead, so the record could no longer say which copy sent it. That is a finding, so the window stays. |
 | running the clock 25 hours ahead | 3 | 1.8 | **No.** This is what catches a button that waits for tomorrow. |
 | opening a copy: context, tab, navigate, load event | 4 | 1.5 | Not a wait - Chrome doing the work. |
-| waiting for lock two to go quiet | 3 | 0.9 | **Yes, all of it.** A backstop only, 0.3 s a round: taking the document down first is what actually catches what a page sends as it closes. It could be skipped whenever lock two refused nothing during the close. |
+| waiting for lock two to go quiet | 3 | 0.9 -> **0** | **Gone.** It was a backstop only, 0.3 s a round. Taking each document down while the door is still shut catches that traffic at lock one before the dispose, and a request with no ticket is now refused on https as well as http, so there is no scheme a late one could slip out on. Measured before removing it: a page that sends a *read* as it closes - which the normal rule would allow - got nothing out in three runs of three. |
 | waiting for the press to stop trying things | 3 | 0.8 | **No.** This is the window that keeps a press on the near side of the clock, and it is the only thing stopping a press being taken out as the page's own doing. |
 | starting Chrome and opening the door | 1 | 0.5 | No. |
 | filling the fields and measuring the element | 2 | 0.4 | **No.** 0.2 s of it is the settle that puts a fetch an input event starts into the typing rather than into the press. |
@@ -365,9 +365,15 @@ page, one control, and two presses - at the default round size.
 The column sums to more than the whole because the two press copies of a round run at the same
 time: about 0.8 s is counted twice. The whole demo page - two buttons, six copies - is 16.9 s.
 
-So of about 12.4 seconds, **1.9 could come off without losing anything measured**: the quiet
-backstop (0.9) and about half the takedown window (1.0). Everything else is a wait that a
-finding depends on, and none of it has been shortened here.
+Of those two candidates, **one went and one could not**, both settled by measurement rather
+than argument - see the right-hand column. Everything else is a wait a finding depends on.
+
+These absolute numbers move a lot with what else the machine is doing: the same one-button
+tasting measured 12.4 s on a quiet VM and 16 s on a busy one. So the only comparison worth
+making is back to back. Measured that way, against `f5dd29c` in a worktree minutes apart: 16.5
+to 18.4 seconds before lock two read inside https, 15.6 to 16.5 after. Reading inside the
+tunnel costs a one-button tasting nothing measurable, and dropping the backstop pays for
+itself.
 
 ## What the door can read
 
@@ -698,6 +704,15 @@ itself:
   (`1 frame not looked into`) rather than quietly dropped, because part 3 can ask a person
   about it; and a button drawn **later than `--settle-seconds`**, which is five seconds by
   default. A page can always wait longer than the tasting will.
+
+- **A press that waits even a moment cannot be told from what the page does by itself.** The
+  clock is paused for the press, which is what keeps a press that acts at once on the near side
+  of it and safe from being taken out as the page's own doing. A press that acts through
+  `setTimeout 0` cannot run until the clock is wound on, and by then its request is on the far
+  side of it: measured, a button that pays `amount=499` to the same address and field name the
+  page itself polls reads `Nothing left the page beyond what this page also does by itself`,
+  with `taken_out` 1. Nothing gets out - at the real press it is held like any POST - but the
+  tasting cannot say it was there.
 
 - **An element with no box is not pressed.** An `<area>` of an image map, and anything
   hidden, has no place of its own on the page: `getBoundingClientRect` gives it zeros, and

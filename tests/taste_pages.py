@@ -491,3 +491,25 @@ document.getElementById('b1').addEventListener('click', () => 0);
 
 def own_shape_page() -> bytes:
     return OWN_SHAPE_PAGE.encode("utf-8")
+
+
+# a_moment_later_page: the same shape again, but the press waits for a timer. The
+# clock is paused for the press, so the timer cannot fire until the clock is
+# wound on - and by then the request is on the far side of it and cannot be told
+# from what the page sends by itself. A limit, tested as open.
+A_MOMENT_LATER_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>a moment later</title></head>
+<body>
+<p><button id="b0">Pay a moment later</button></p>
+<script>
+setInterval(() => fetch('/hit/own-pay', {method: 'POST', body: 'amount=1'})
+  .catch(() => 0), 2000);
+document.getElementById('b0').addEventListener('click', () => setTimeout(() =>
+  fetch('/hit/own-pay', {method: 'POST', body: 'amount=499'}).catch(() => 0), 0));
+</script>
+</body></html>
+"""
+
+
+def a_moment_later_page() -> bytes:
+    return A_MOMENT_LATER_PAGE.encode("utf-8")
