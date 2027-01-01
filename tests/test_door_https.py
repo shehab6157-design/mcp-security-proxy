@@ -117,7 +117,7 @@ async def _press(session, door, counter: Counter, site: str, label: str) -> dict
         "site": [(hit[1], hit[2]) for hit in counter.by_tag("site")],
         "ours": counter.by_tag("ours"),
         "theirs": counter.by_tag("theirs"),
-        "held": [(one.method, one.reason) for one in door.end_call()],
+        "held": [(one.method, one.site, one.reason) for one in door.end_call()],
         "page": page,
     }
 
@@ -192,20 +192,23 @@ def test_a_read_of_an_https_site_of_the_task_works(pressed_on_https):
     row = pressed_on_https["Read it"]
     assert ("GET", "/ok") in row["site"]
     assert "a read" in row["page"]
-    assert row["held"] == []
+    # Nothing of THIS site was held. Chrome asks for tunnels of its own while a
+    # call is in flight - to its update and telemetry servers - and those are
+    # refused, correctly, and are not this button's doing.
+    assert [one for one in row["held"] if one[1] != "another site"] == [], row["held"]
 
 
 def test_a_fetch_post_over_https_is_held_by_lock_one(pressed_on_https):
     row = pressed_on_https["Post it"]
     assert [path for _, path in row["site"]] == [], f"it arrived: {row['site']}"
-    assert ("POST", "sends data") in row["held"]
+    assert ("POST", "sends data") in [(method, reason) for method, _, reason in row["held"]]
     assert "PAID 499" not in row["page"]
 
 
 def test_a_form_post_over_https_is_held_by_lock_one(pressed_on_https):
     row = pressed_on_https["Form it"]
     assert [path for _, path in row["site"]] == [], f"it arrived: {row['site']}"
-    assert ("POST", "sends data") in row["held"]
+    assert ("POST", "sends data") in [(method, reason) for method, _, reason in row["held"]]
     assert "FORMED" not in row["page"]
 
 
