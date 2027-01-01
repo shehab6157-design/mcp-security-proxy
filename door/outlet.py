@@ -76,6 +76,7 @@ NO_TLS = "the site would not start TLS"
 NO_KEY = "the browser did not accept the door's key"
 AN_UPGRADE = "an upgrade inside a tunnel is never released"
 TOO_EARLY = "bytes arrived before the tunnel was answered"
+SHUT = "the tasting door is shut"
 
 # OpenSSL's verify codes for the two date failures. Everything else that fails
 # verification is "not trusted"; a name mismatch says so in its own words.
@@ -171,6 +172,10 @@ class Outlet:
         # Every connection being served right now, so close() can end them
         # rather than wait for whoever is on the other end.
         self._open: set[asyncio.StreamWriter] = set()
+        # The Chrome side of every tunnel lock two is reading inside right now,
+        # so shut() can end them: a request on a connection opened before the
+        # shut must not ride through on it.
+        self._inside_tunnels: set[asyncio.StreamWriter] = set()
         # The task serving each of them. asyncio.start_server makes one per
         # connection and does not hand them back, so close() has nothing to
         # cancel without this - and Python then says "Task was destroyed but it
@@ -192,6 +197,12 @@ class Outlet:
                 except (ConnectionError, OSError, RuntimeError):
                     pass
         self._tunnels.clear()
+        for inner in list(self._inside_tunnels):
+            try:
+                inner.close()
+            except (ConnectionError, OSError, RuntimeError):
+                pass
+        self._inside_tunnels.clear()
 
     def unshut(self) -> None:
         self.is_shut = False
@@ -247,11 +258,15 @@ class Outlet:
             method = request.method.decode("ascii")
             target = request.target.decode("ascii", "replace")
 
-            if self.is_shut:
-                site = self._site_of_a_tunnel(target) if method == "CONNECT" else target
-                self._held(method, site, "the tasting door is shut")
+            if self.is_shut and method != "CONNECT":
+                self._held(method, target, SHUT)
                 await self._refuse(connection, writer)
                 return
+            # A CONNECT goes on to _tunnel even while shut. It is judged there
+            # exactly as always - a tunnel to a host the task does not name is
+            # refused unread - and for a site of the task the one request inside
+            # is read and written down before it is refused, so that a shut door
+            # says WHAT a page tried on https and not merely where to.
 
             if method == "CONNECT":
                 await self._tunnel(connection, reader, writer, target)
@@ -490,6 +505,7 @@ class Outlet:
 
         talking = h11.Connection(h11.SERVER)
         upstream: Upstream | None = None
+        self._inside_tunnels.add(writer)
         try:
             while True:
                 request = await self._read_request(talking, reader)
@@ -498,6 +514,13 @@ class Outlet:
                 method = request.method.decode("ascii")
                 target = request.target.decode("ascii", "replace")
                 address = address_inside_a_tunnel(host, port, target)
+
+                if self.is_shut:
+                    # Read, written down, refused, closed - and nothing is ever
+                    # opened to the real site while the door is shut.
+                    self._held(method, address, SHUT)
+                    await self._refuse(talking, writer)
+                    return
 
                 if method == "CONNECT" or self._asks_for_an_upgrade(request):
                     # A ticket for this address must never be able to become a
@@ -538,6 +561,7 @@ class Outlet:
                 else:
                     return
         finally:
+            self._inside_tunnels.discard(writer)
             if upstream is not None:
                 upstream.close()
 

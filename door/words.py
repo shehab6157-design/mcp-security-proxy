@@ -219,6 +219,15 @@ def _other_for_a_person(one: Any, page: str) -> str:
     if one.what == "a target lock one could not watch":
         return f"Starts something lock one could not watch, pointed at {where}."
     if one.what == "only lock two":
+        # On https this used to be a host and nothing else, because lock two
+        # judged a tunnel and then piped bytes. It reads inside one now, so it
+        # has a method and an address to say.
+        method = (one.method or "").upper()
+        if method not in ("", "-", "CONNECT"):
+            return (
+                f"Sends {quoted(method)} to {quoted(_path(one.address))} on {where}"
+                " - only lock two saw it."
+            )
         return f"Something only lock two saw went to {where}."
     if one.what == "too many to write down":
         return "It tried more things than the tasting writes down."

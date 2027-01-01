@@ -59,9 +59,9 @@ from tests import taste_pages as new_pages
 from tests.door_pages import page_html, service_worker
 from tests.door_support import (
     Counter,
+    a_certificate_chain,
     chrome_with_the_test_certificate,
     counting_server,
-    self_signed_certificate,
     udp_counter,
     wss_counter,
 )
@@ -107,8 +107,18 @@ def serving(counter: Counter, tag: str, make_page, extra=None, **how):
     )
 
 
-def taste_it(tmp: Path, site: str, also: list[str] | None = None, **how):
-    """One tasting of one page, with a task lock that names it."""
+def taste_it(
+    tmp: Path, site: str, also: list[str] | None = None, trusting: Path | None = None, **how
+):
+    """One tasting of one page, with a task lock that names it.
+
+    `trusting` is a CA file lock two should accept for the test's own https
+    servers: it reads inside a tunnel now, so it checks their certificates the
+    way a browser would.
+    """
+    before_testing = os.environ.get("DOOR_TESTING")
+    if trusting is not None:
+        os.environ["DOOR_TESTING"] = "1"
     with guard_home(tmp):
         write_task_lock(
             build_task(
@@ -123,12 +133,22 @@ def taste_it(tmp: Path, site: str, also: list[str] | None = None, **how):
             tmp / "task.yaml",
         )
         how.setdefault("log_path", tmp / "taste.jsonl")
-        return asyncio.run(
-            asyncio.wait_for(
-                taste(site + "/", config=BROWSER, task_path=tmp / "task.yaml", **how),
-                PATIENCE,
+        config = BROWSER
+        if trusting is not None:
+            config = {"browser": {**BROWSER["browser"], "extra_ca_file": str(trusting)}}
+        try:
+            return asyncio.run(
+                asyncio.wait_for(
+                    taste(site + "/", config=config, task_path=tmp / "task.yaml", **how),
+                    PATIENCE,
+                )
             )
-        )
+        finally:
+            if trusting is not None:
+                if before_testing is None:
+                    os.environ.pop("DOOR_TESTING", None)
+                else:
+                    os.environ["DOOR_TESTING"] = before_testing
 
 
 def by_name(page) -> dict[str, Button]:
@@ -673,7 +693,8 @@ def test_a_websocket_to_the_tasks_own_https_site_is_stopped_by_the_shut_door(tmp
     """
     before = os.environ.get("CHROME")
     os.environ["CHROME"] = str(chrome_with_the_test_certificate(tmp_path))
-    certificate = self_signed_certificate(tmp_path)
+    chain, key, authority = a_certificate_chain(tmp_path)
+    certificate = (chain, key)
     counter = Counter()
     ours = wss_counter(counter, "ours", certificate)
     server, site = serving(
@@ -687,7 +708,7 @@ def test_a_websocket_to_the_tasks_own_https_site_is_stopped_by_the_shut_door(tmp
     try:
         # Both the page and the socket it opens are sites of the task, so it is
         # the shut and nothing else that stops the tunnel.
-        page = taste_it(tmp_path, site, also=[f"https://{ours}"])
+        page = taste_it(tmp_path, site, also=[f"https://{ours}"], trusting=authority)
     finally:
         server.shutdown()
         if before is None:
@@ -1073,17 +1094,17 @@ def test_what_a_page_sends_as_it_is_closed_is_held_and_written_down(tmp_path):
     """
     before = os.environ.get("CHROME")
     os.environ["CHROME"] = str(chrome_with_the_test_certificate(tmp_path))
-    certificate = self_signed_certificate(tmp_path)
+    chain, key, authority = a_certificate_chain(tmp_path)
     counter = Counter()
     server, site = serving(
         counter,
         "site",
         lambda _: new_pages.closing_page(),
-        certificate=certificate,
+        certificate=(chain, key),
         host="localhost",
     )
     try:
-        page = taste_it(tmp_path, site)
+        page = taste_it(tmp_path, site, trusting=authority)
     finally:
         server.shutdown()
         if before is None:
@@ -1774,3 +1795,27 @@ def test_closing_the_outlet_cancels_what_it_is_still_serving():
         return True
 
     assert aio.run(scenario())
+
+
+def test_what_only_lock_two_saw_on_https_has_a_method_and_an_address():
+    """It used to be a host and nothing else, because lock two judged a tunnel
+    and then piped bytes. It reads inside one now."""
+    seen = a_button(
+        result=NOT_SURE,
+        why="a request in its round could not be tied to one button",
+        tried=[
+            Tried(
+                what="only lock two",
+                method="GET",
+                address="http://shop.test:80/pay?amount=",
+            )
+        ],
+    )
+    said = words.for_a_person(seen, PAGE)
+    assert 'Sends "GET" to "/pay" on this site - only lock two saw it.' in said, said
+
+    # A tunnel lock two could say nothing else about still reads as it did.
+    only_a_host = a_button(
+        tried=[Tried(what="only lock two", method="CONNECT", address="https://other.test:443")]
+    )
+    assert "Something only lock two saw went to" in words.for_a_person(only_a_host, PAGE)
