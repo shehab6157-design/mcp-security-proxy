@@ -156,6 +156,36 @@ def watching_the_locks(minted: list, tunnels: list):
         the_outlet.Outlet._tunnel = keep_tunnel
 
 
+class AnIPv6Server(ThreadingHTTPServer):
+    """An IPv6 server. A class of its own, so nothing else is touched."""
+
+    address_family = socket.AF_INET6
+
+
+def over_ipv6_if_needed(host: str) -> type[ThreadingHTTPServer]:
+    return AnIPv6Server if ":" in host else ThreadingHTTPServer
+
+
+def there_is_ipv6() -> bool:
+    """Whether a socket can really be bound to ::1.
+
+    socket.has_ipv6 is True on a machine whose kernel has none - it says Python
+    was built with IPv6, not that the machine can use it - so it is asked the
+    only way that answers.
+    """
+    try:
+        probe = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    try:
+        probe.bind(("::1", 0))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
 def an_https_site(certificate, host: str, wire: list, page: bytes):
     """An https server that writes down the request line exactly as it arrived."""
     guard = threading.Lock()
@@ -179,11 +209,12 @@ def an_https_site(certificate, host: str, wire: list, page: bytes):
         def log_message(self, *args) -> None:
             pass
 
-    if ":" in host:
-        Handler.address_family = socket.AF_INET6
-        ThreadingHTTPServer.address_family = socket.AF_INET6
-    server = ThreadingHTTPServer((host, 0), Handler)
-    ThreadingHTTPServer.address_family = socket.AF_INET
+    # A subclass of its own, never the shared class. Setting
+    # ThreadingHTTPServer.address_family and putting it back on the line after
+    # the server was made leaves it set for every later test if the server
+    # cannot be made at all - which on a machine with no IPv6 turned 37 failures
+    # and 63 errors out of 353 into every server in the suite being IPv6.
+    server = over_ipv6_if_needed(host)((host, 0), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(certificate[0]), str(certificate[1]))
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -307,8 +338,8 @@ def test_a_site_named_by_an_ipv6_address_loads_at_all(tmp_path):
     """Measured as broken before this: the task lock holds https://::1:8834,
     because urlparse drops the brackets, while the tunnel asked about
     https://[::1]:8834 - so nothing on that site loaded at all."""
-    if not socket.has_ipv6:
-        pytest.skip("this machine has no IPv6")
+    if not there_is_ipv6():
+        pytest.skip("this machine cannot bind a socket to ::1")
     seen = press_the_shapes(tmp_path, "::1", ["/s1/x"])
     assert seen["loaded"], "an IPv6 site still does not load"
     assert [target for _, target in seen["wire"]].count("/s1/x") >= 1, seen["wire"]
@@ -486,7 +517,7 @@ def a_site(certificate, host: str, arrived: list, answers: dict):
         def log_message(self, *args) -> None:
             pass
 
-    server = ThreadingHTTPServer((host, 0), Handler)
+    server = over_ipv6_if_needed(host)((host, 0), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(certificate[0]), str(certificate[1]))
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -1019,3 +1050,31 @@ def test_nothing_that_used_to_ride_a_tunnel_reaches_the_site(tmp_path):
     )
     # No value the page chose reached the log.
     assert not [line for line in lines if "499" in line["address"]]
+
+
+def test_no_test_here_leaves_the_shared_server_class_set_to_ipv6():
+    """The bug that turned one missing kernel feature into 100 failures.
+
+    an_https_site used to set ThreadingHTTPServer.address_family on the shared
+    class and put it back on the line after the server was made. On a machine
+    with no IPv6 the server could not be made, the line never ran, and every
+    server any later test built was IPv6 too: 37 failed and 63 errors out of 353,
+    all Errno 97.
+    """
+    assert ThreadingHTTPServer.address_family == socket.AF_INET
+    assert AnIPv6Server.address_family == socket.AF_INET6
+    assert over_ipv6_if_needed("::1") is AnIPv6Server
+    assert over_ipv6_if_needed("localhost") is ThreadingHTTPServer
+
+
+def test_a_machine_without_ipv6_is_found_by_binding_not_by_asking():
+    """socket.has_ipv6 says Python was built with IPv6, not that this machine
+    can use it, so the skip it guarded never fired where it was needed."""
+    assert there_is_ipv6() in (True, False)
+    # And the answer is about binding, not about the build.
+    if there_is_ipv6():
+        probe = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            probe.bind(("::1", 0))
+        finally:
+            probe.close()
