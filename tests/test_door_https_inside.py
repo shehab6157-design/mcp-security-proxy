@@ -26,6 +26,7 @@ import pytest
 
 import door.outlet as the_outlet
 import door.tickets as the_tickets
+from door.door import door_for
 from door.taste import Copy, Notes, tasting_door
 from door.tickets import address_inside_a_tunnel, request_key
 from proxy.addresses import normalize_origin
@@ -762,3 +763,236 @@ def test_a_site_whose_certificate_does_not_check_out_is_refused(tmp_path, how, r
     assert seen["answers"][0][0] == 403, seen["answers"]
     assert seen["arrived"] == []
     assert [one[2] for one in seen["held"]] == [reason]
+
+
+def test_a_tunnel_to_a_host_the_task_does_not_name_is_refused_unread(tmp_path):
+    """Judged before any TLS, so lock two reads nothing of it at all.
+
+    Chrome asks for tunnels of its own - to its update and telemetry servers -
+    and unless the task names that host, lock two never offers a handshake and
+    never sees a byte inside.
+    """
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    arrived: list = []
+    server, port = a_site((chain, key), "localhost", arrived, {})
+    try:
+        with an_outlet(tmp_path, ("https://named.example:443",), authority) as (
+            outlet,
+            _,
+            held,
+        ):
+
+            async def scenario():
+                where = await outlet.start()
+                head, answers = await inside_a_tunnel(
+                    where, "localhost", port, [{"target": "/ok"}]
+                )
+                await outlet.close()
+                return head, answers
+
+            head, answers = asyncio.run(scenario())
+    finally:
+        server.shutdown()
+
+    assert head.startswith(b"HTTP/1.1 403"), head
+    assert answers == [], "a handshake was offered to a host the task does not name"
+    assert arrived == []
+    assert [one[2] for one in held] == ["other site"]
+
+
+def test_no_header_value_and_no_body_reaches_the_held_line(tmp_path):
+    """A Cookie, an Authorization header and a body, on a refused request."""
+    seen = run_inside(
+        tmp_path,
+        [
+            {
+                "target": "/pay?token=abc123",
+                "method": "POST",
+                "body": b"amount=499&card=4111111111111111",
+                "headers": [
+                    ("cookie", "session=dana-secret"),
+                    ("authorization", "Bearer a-real-token"),
+                ],
+                "ticket": False,
+            }
+        ],
+    )
+    assert seen["answers"][0][0] == 403
+    assert seen["arrived"] == [], "the body was read from a refused request"
+    said = " ".join(str(one) for one in seen["held"])
+    for must_not_be_there in (
+        "dana-secret",
+        "a-real-token",
+        "Bearer",
+        "4111111111111111",
+        "amount=499",
+    ):
+        assert must_not_be_there not in said, f"{must_not_be_there!r} reached the held line"
+
+    # And the address goes into the log with its values cut out, like any other.
+    from door.rule import redacted_address
+
+    assert redacted_address(seen["held"][0][1]).endswith("/pay?token=")
+
+
+def test_the_extra_ca_file_is_ignored_without_door_testing(tmp_path, monkeypatch):
+    """The third test-only switch, gated like the other two."""
+    from door.door import Door
+
+    monkeypatch.delenv("DOOR_TESTING", raising=False)
+    monkeypatch.setenv("AGENT_GUARD_HOME", str(tmp_path / "guard"))
+    shut_out = Door(
+        {
+            "door_log_path": str(tmp_path / "door.jsonl"),
+            "browser": {"extra_ca_file": str(tmp_path / "anything.pem")},
+        }
+    )
+    assert shut_out.extra_ca_file is None
+    assert shut_out.outlet.extra_ca_file is None
+
+    monkeypatch.setenv("DOOR_TESTING", "1")
+    allowed = Door(
+        {
+            "door_log_path": str(tmp_path / "door.jsonl"),
+            "browser": {"extra_ca_file": str(tmp_path / "anything.pem")},
+        }
+    )
+    assert allowed.extra_ca_file == str(tmp_path / "anything.pem")
+
+
+# ---------------------------------------------------------------------------
+# the things that used to ride a tunnel, through a real Chrome
+# ---------------------------------------------------------------------------
+
+RIDERS_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>riders</title></head>
+<body><p>loaded</p>
+<script>
+// A window of the page's own site that posts and then closes itself. Measured on
+// 31 December: one click got two POSTs out, and the log counted one as held.
+document.getElementById = document.getElementById;
+const open_one = () => window.open('/closer', '_blank');
+// A prerender, which lock one never sees.
+const rules = document.createElement('script');
+rules.type = 'speculationrules';
+rules.textContent = JSON.stringify({prerender: [{urls: ['/prerendered']}]});
+document.head.append(rules);
+// A service worker, whose update check Chrome makes by itself.
+if (navigator.serviceWorker) navigator.serviceWorker.register('/sw.js').catch(() => 0);
+addEventListener('pagehide', () => {
+  navigator.sendBeacon('/beacon', 'amount=499');
+  fetch('/keepalive', {method: 'POST', keepalive: true, body: 'amount=499'}).catch(() => 0);
+});
+open_one();
+</script>
+</body></html>
+"""
+
+CLOSER_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>closer</title></head>
+<body><script>
+fetch('/from-the-window', {method: 'POST', keepalive: true, body: 'amount=499'})
+  .catch(() => 0);
+addEventListener('pagehide', () => navigator.sendBeacon('/window-beacon', 'amount=499'));
+setTimeout(() => window.close(), 150);
+</script></body></html>
+"""
+
+SERVICE_WORKER = "self.addEventListener('install', () => {});"
+
+
+def test_nothing_that_used_to_ride_a_tunnel_reaches_the_site(tmp_path):
+    """The whole of the WHY list, on https, counted by the site itself.
+
+    A window of the page's own site that closes itself, the page's own pagehide
+    beacon and keepalive fetch as its tab goes, a prerender and a service
+    worker's update check. Every one of them used to reach a site of the task,
+    because lock two judged one CONNECT and piped bytes after it.
+    """
+    before = os.environ.get("CHROME")
+    before_testing = os.environ.get("DOOR_TESTING")
+    os.environ["CHROME"] = str(chrome_with_the_test_certificate(tmp_path))
+    os.environ["DOOR_TESTING"] = "1"
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    arrived: list = []
+    refused: list = []
+    pages = {
+        "/": ("plain", RIDERS_PAGE.encode("utf-8")),
+        "/closer": ("plain", CLOSER_PAGE.encode("utf-8")),
+        "/sw.js": ("plain", SERVICE_WORKER.encode("utf-8")),
+        "/prerendered": ("plain", b"prerendered"),
+    }
+    server, port = a_site((chain, key), "localhost", arrived, pages)
+    site = f"https://localhost:{port}"
+
+    keep_held = the_outlet.Outlet._held
+
+    def held(self, method, address, reason):
+        refused.append((method, address, reason))
+        return keep_held(self, method, address, reason)
+
+    the_outlet.Outlet._held = held
+    try:
+        with guard_home(tmp_path):
+            write_task_lock(
+                build_task(
+                    sites=[normalize_origin(site) or site],
+                    may_pay=False,
+                    may_send=False,
+                    may_delete=False,
+                    may_login=False,
+                    hours=2,
+                    now=datetime.now(timezone.utc),
+                ),
+                tmp_path / "task.yaml",
+            )
+
+            async def run():
+                # The agent's own door, with its own log: no tasting, no shut,
+                # just the ordinary rule - which is the thing under test.
+                config = {
+                    "door": True,
+                    "agent_id": "browser-agent",
+                    "door_log_path": str(tmp_path / "door.jsonl"),
+                    "browser": {
+                        **BROWSER["browser"],
+                        "extra_ca_file": str(authority),
+                    },
+                    "task_path": str(tmp_path / "task.yaml"),
+                }
+                async with door_for(config) as door:
+                    assert door is not None and not door.error, door and door.error
+                    await door.command("Target.createTarget", {"url": site + "/"})
+                    await asyncio.sleep(6.0)
+
+            asyncio.run(run())
+    finally:
+        the_outlet.Outlet._held = keep_held
+        server.shutdown()
+        for name, was in (("CHROME", before), ("DOOR_TESTING", before_testing)):
+            if was is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = was
+
+    got = [(method, path) for method, path, _ in arrived]
+    posted = [(method, path) for method, path in got if method != "GET"]
+    assert posted == [], f"a POST still rode the tunnel out: {posted}"
+    for never in ("/beacon", "/keepalive", "/from-the-window", "/window-beacon"):
+        assert never not in [path for _, path in got], f"{never} arrived"
+    assert "/prerendered" not in [path for _, path in got], "the prerender arrived"
+
+    # And the door now has something to say about them, with their addresses -
+    # which for https it never could before.
+    lines = [
+        json.loads(line)
+        for line in (tmp_path / "door.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    about_the_site = [line for line in lines if line["address"].startswith("https://localhost")]
+    assert about_the_site, f"nothing about the site was written down: {lines}"
+    assert {line["method"] for line in about_the_site} != {"CONNECT"}, (
+        "only tunnels were written down, which is what it could say before: "
+        f"{[(one['method'], one['address']) for one in about_the_site]}"
+    )
+    # No value the page chose reached the log.
+    assert not [line for line in lines if "499" in line["address"]]
