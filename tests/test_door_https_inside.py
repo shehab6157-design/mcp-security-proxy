@@ -864,6 +864,21 @@ def test_the_extra_ca_file_is_ignored_without_door_testing(tmp_path, monkeypatch
 # the things that used to ride a tunnel, through a real Chrome
 # ---------------------------------------------------------------------------
 
+def any_inside_the_log(where: Path) -> bool:
+    """Whether the log yet says something about the site other than a tunnel.
+
+    A CONNECT and a host name is all it could ever say for https before; a line
+    with a method and a path is the thing this part added.
+    """
+    if not where.exists():
+        return False
+    for line in where.read_text(encoding="utf-8").splitlines():
+        one = json.loads(line)
+        if one["address"].startswith("https://localhost") and one["method"] != "CONNECT":
+            return True
+    return False
+
+
 RIDERS_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>riders</title></head>
 <body><p>loaded</p>
@@ -963,7 +978,15 @@ def test_nothing_that_used_to_ride_a_tunnel_reaches_the_site(tmp_path):
                 async with door_for(config) as door:
                     assert door is not None and not door.error, door and door.error
                     await door.command("Target.createTarget", {"url": site + "/"})
-                    await asyncio.sleep(6.0)
+                    # Wait for the thing being measured rather than a flat sleep:
+                    # the page has to load, open its window, register a worker and
+                    # have a prerender start, and a six-second sleep failed one
+                    # run in three on a loaded VM.
+                    for _ in range(200):
+                        await asyncio.sleep(0.1)
+                        if any_inside_the_log(tmp_path / "door.jsonl"):
+                            break
+                    await asyncio.sleep(1.0)
 
             asyncio.run(run())
     finally:
