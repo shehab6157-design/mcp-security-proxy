@@ -626,6 +626,7 @@ def an_outlet(tmp: Path, sites: tuple[str, ...], authority: Path | None):
 
     with guard_home_only(tmp):
         held: list = []
+        notes: list = []
         tickets = Tickets()
         certificates = Certificates(door_tls_key(), guard_home() / DOOR_TLS_KEY_NAME)
         outlet = Outlet(
@@ -634,9 +635,11 @@ def an_outlet(tmp: Path, sites: tuple[str, ...], authority: Path | None):
             on_held=lambda method, address, site, reason: held.append(
                 (method, address, reason)
             ),
+            on_note=notes.append,
             certificates=certificates,
             extra_ca_file=str(authority) if authority else None,
         )
+        outlet.notes_written = notes
         try:
             yield outlet, tickets, held
         finally:
@@ -1433,9 +1436,9 @@ def test_a_tunnel_that_says_nothing_is_not_blamed_on_the_key(tmp_path):
     async def say_nothing(reader, writer):
         writer.close()
 
-    assert what_the_tunnel_was_told(tmp_path, say_nothing) == [
-        "the tunnel was opened and closed with nothing said in it"
-    ]
+    # Not a held request at all any more: see
+    # test_three_quiet_tunnels_say_once_that_the_key_may_be_the_trouble.
+    assert what_the_tunnel_was_told(tmp_path, say_nothing) == []
 
 
 def test_plain_http_where_tls_is_expected_says_so(tmp_path):
@@ -1473,9 +1476,7 @@ def test_a_handshake_that_works_and_then_says_nothing_says_so(tmp_path):
         await writer.start_tls(context, server_hostname="localhost")
         writer.close()
 
-    assert what_the_tunnel_was_told(tmp_path, handshake_then_nothing) == [
-        "the tunnel was opened and closed with nothing said in it"
-    ]
+    assert what_the_tunnel_was_told(tmp_path, handshake_then_nothing) == []
 
 
 def test_a_site_that_cannot_be_reached_at_all_says_so(tmp_path):
@@ -1736,3 +1737,69 @@ def test_lock_one_sees_the_preflight_between_two_sites_of_the_task(tmp_path):
     # The PUT's preflight arrives; the PUT itself sends data, so it is held.
     assert ("OPTIONS", "/put") in asked, asked
     assert ("PUT", "/put") not in asked, "a PUT got out"
+
+
+def test_three_quiet_tunnels_say_once_that_the_key_may_be_the_trouble(tmp_path):
+    """The signal, as one line and not one per tunnel.
+
+    A tunnel that carries no request is not a held request - Chrome opens one
+    whenever a press starts a page load that lock one then holds. What is worth
+    saying is that NO request has ever been read inside ANY tunnel, which is what
+    a browser refusing the door's key looks like.
+    """
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    arrived: list = []
+    server, port = a_site((chain, key), "localhost", arrived, {"/ok": ("plain", b"ok")})
+    site = f"https://localhost:{port}"
+    try:
+        with an_outlet(tmp_path, (site,), authority) as (outlet, tickets, held):
+
+            async def quiet(reader, writer):
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                context.set_alpn_protocols(["http/1.1"])
+                await writer.start_tls(context, server_hostname="localhost")
+                writer.close()
+
+            async def scenario():
+                where = await outlet.start()
+                for _ in range(4):
+                    await a_bare_tunnel(where, "localhost", port, quiet)
+                said_after_four = list(outlet.notes_written)
+                # And once a request really is read inside one, it stops being a
+                # question about the key at all.
+                tickets.mint("GET", address_inside_a_tunnel("localhost", port, "/ok"))
+                await inside_a_tunnel(where, "localhost", port, [{"target": "/ok"}])
+                for _ in range(3):
+                    await a_bare_tunnel(where, "localhost", port, quiet)
+                await outlet.close()
+                return said_after_four, list(outlet.notes_written)
+
+            after_four, at_the_end = asyncio.run(scenario())
+    finally:
+        server.shutdown()
+
+    assert len(after_four) == 1, after_four
+    assert "may not be accepting the door's key" in after_four[0]
+    assert at_the_end == after_four, "it was said more than once"
+    assert held == [], f"a quiet tunnel was written down as a held request: {held}"
+
+
+def test_a_note_is_not_a_held_request(tmp_path, monkeypatch):
+    """It goes in the log and nowhere else: not into the count, and not into
+    what the agent is told about the call it happened during."""
+    from door.door import Door, held_summary
+
+    monkeypatch.setenv("AGENT_GUARD_HOME", str(tmp_path / "guard"))
+    door = Door({"door_log_path": str(tmp_path / "door.jsonl")})
+    door.start_call()
+    door._write_note("tunnels keep closing with nothing said in them")
+    assert door.held == []
+    assert door.held_count == 0
+    assert door.end_call() == []
+    assert held_summary([]) == ""
+    # And it is in the log, as its own kind of line.
+    written = (tmp_path / "door.jsonl").read_text(encoding="utf-8")
+    assert "nothing said" in written
+    assert '"method": "-"' in written

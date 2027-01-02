@@ -84,7 +84,20 @@ WRONG_NAME = "the certificate is not for this host name"
 BAD_DATES = "the certificate has expired or is not yet valid"
 NO_TLS = "the site would not start TLS"
 NO_KEY = "the browser answered the door's certificate with a TLS alert"
-NOTHING_SAID = "the tunnel was opened and closed with nothing said in it"
+# Not a held request: a note of its own kind. A tunnel that carried no request
+# asked for nothing, so it must not be counted against anything.
+NOTHING_SAID = "a tunnel was opened and closed with nothing said in it"
+MAYBE_NOT_THE_KEY = (
+    "tunnels keep closing with nothing said in them and no request has ever been "
+    "read inside one: the browser may not be accepting the door's key"
+)
+
+# How many quiet tunnels with no request ever read inside it takes before that is
+# said. Measured: a healthy door produces a couple as a matter of course, because
+# Chrome opens a tunnel for a page load that lock one then holds, so one is no
+# evidence at all. With a browser that will not accept the key every tunnel is
+# quiet, so three comes round at once.
+QUIET_TUNNELS_BEFORE_SAYING = 3
 NOT_TLS_AT_ALL = "what came down the tunnel was not TLS"
 NO_SITE = "the site could not be reached"
 AN_UPGRADE = "an upgrade inside a tunnel is never released"
@@ -162,6 +175,7 @@ class Outlet:
         tickets,
         read_lock: Callable[[], tuple[object, str | None]],
         on_held: Callable[[str, str, str, str], None],
+        on_note: Callable[[str], None] | None = None,
         host: str = "127.0.0.1",
         certificates=None,
         extra_ca_file: str | None = None,
@@ -175,7 +189,13 @@ class Outlet:
         self.extra_ca_file = extra_ca_file
         self.read_lock = read_lock
         self.on_held = on_held
+        # Notes are not held requests: nothing counts them, nothing tells the
+        # agent about them, and they are not in the count of held requests.
+        self.on_note = on_note
         self.host = host
+        self.quiet_tunnels = 0
+        self.requests_read_inside = 0
+        self._said_it_may_be_the_key = False
         self.port: int | None = None
         self.is_shut = False
         self._server: asyncio.AbstractServer | None = None
@@ -549,9 +569,14 @@ class Outlet:
             await writer.start_tls(self._as_the_site(host))
         except (ssl.SSLError, OSError) as exc:
             why = self._why_the_handshake_failed(exc)
+            if why == NOTHING_SAID:
+                # Nothing was asked for, so there is nothing to hold. Chrome
+                # opens and drops tunnels as a matter of course.
+                self._a_tunnel_said_nothing()
+                return
+            # The other two ARE something a client sent: plain HTTP where TLS was
+            # expected, or bytes that are not TLS at all. Those are worth a line.
             self._held("CONNECT", site, why)
-            # Only the one that really is about the key is worth a warning; the
-            # other two are ordinary things a client does.
             if why == NO_KEY:
                 log.warning("the browser refused the door's certificate")
             return
@@ -565,15 +590,10 @@ class Outlet:
                 request = await self._read_request(talking, reader)
                 if request is None:
                     if not said_something:
-                        # The handshake worked and the connection closed with no
-                        # request in it. Measured: this is what a Chrome told to
-                        # accept a different key looks like - it completes the
-                        # handshake, judges the certificate, and closes. Tunnel
-                        # after tunnel of this is the signal that the flag has
-                        # stopped being honoured.
-                        self._held("CONNECT", site, NOTHING_SAID)
+                        self._a_tunnel_said_nothing()
                     return
                 said_something = True
+                self.requests_read_inside += 1
                 method = request.method.decode("ascii")
                 target = request.target.decode("ascii", "replace")
 
@@ -656,6 +676,32 @@ class Outlet:
             self._inside_tunnels.discard(writer)
             if upstream is not None:
                 upstream.close()
+
+    def _a_tunnel_said_nothing(self) -> None:
+        """A tunnel whose handshake worked and that carried no request.
+
+        This is NOT a held request and is never written down as one. Chrome opens
+        such a tunnel whenever a press starts a page load that lock one then
+        holds: the tunnel is made and never used. Counting it against the button
+        turned the commonest button there is - a plain link - from "tasted, opens
+        /ok on this site" into "not sure", on every https site.
+
+        It is also, measured, what a browser that will not accept the door's key
+        looks like: it completes the handshake, judges the certificate and closes
+        with nothing said. The difference is not one tunnel against another, it is
+        whether ANY request has ever been read inside ANY tunnel since this door
+        opened. So that is said once, as one line, and never per tunnel.
+        """
+        self.quiet_tunnels += 1
+        if (
+            self.requests_read_inside == 0
+            and self.quiet_tunnels >= QUIET_TUNNELS_BEFORE_SAYING
+            and not self._said_it_may_be_the_key
+        ):
+            self._said_it_may_be_the_key = True
+            log.warning("%s", MAYBE_NOT_THE_KEY)
+            if self.on_note is not None:
+                self.on_note(MAYBE_NOT_THE_KEY)
 
     async def _once_to_the_site(
         self, talking, reader, writer, request, upstream, host, port

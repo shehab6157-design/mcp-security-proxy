@@ -1852,3 +1852,40 @@ def test_a_press_that_waits_for_a_timer_cannot_be_told_from_the_pages_own(tmp_pa
     assert words.for_a_person(button, page.url) == (
         "Nothing left the page beyond what this page also does by itself."
     )
+
+
+def test_a_plain_link_on_an_https_page_is_tasted(tmp_path):
+    """The commonest button there is, and the one part 3 lets through.
+
+    Chrome opens a tunnel whenever a press starts a page load, and lock one then
+    holds the load - so the tunnel carries no request and is closed unused. While
+    that was written down as a held request, the tasting counted it against the
+    button and this read "not sure: a request in its round could not be tied to
+    one button", on every https site. A tunnel that carried nothing asked for
+    nothing.
+    """
+    from tests.door_support import a_certificate_chain
+
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    counter = Counter()
+    page = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>link</title>'
+        '</head><body><p><a href="/ok">Read on</a></p></body></html>'
+    ).encode("utf-8")
+    server, site = serving(
+        counter,
+        "site",
+        lambda _: page,
+        {"/ok": b"the next page"},
+        certificate=(chain, key),
+        host="localhost",
+    )
+    try:
+        tasted = taste_it(tmp_path, site, trusting=authority)
+    finally:
+        server.shutdown()
+
+    button = tasted.buttons[0]
+    assert button.result == TASTED, (button.why, button.tried)
+    assert not [one for one in button.tried if one.what == "only lock two"], button.tried
+    assert words.for_a_person(button, tasted.url) == 'Opens "/ok" on this site.'

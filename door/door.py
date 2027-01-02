@@ -157,6 +157,7 @@ class Door:
             tickets=self.tickets,
             read_lock=self.read_lock,
             on_held=self._write_held,
+            on_note=self._write_note,
             extra_ca_file=self.extra_ca_file,
         )
 
@@ -483,6 +484,16 @@ class Door:
         if lock is not None and site in lock.sites:
             return site
         return "another site"
+
+    def _write_note(self, reason: str) -> None:
+        """Something worth keeping that is not a request anyone made.
+
+        It goes in the log and nowhere else: not into self.held, not into the
+        count, not into what the agent is told about this call. A note is not a
+        held request and must never be counted as one.
+        """
+        if self.held_log is not None:
+            self.held_log.append(method="-", address="-", reason=reason, lock="two")
 
     def _write_held(
         self, method: str, url: str, site: str, reason: str, which_lock: str = "two"
