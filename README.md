@@ -1,5 +1,7 @@
 # MCP Security Proxy
 
+**Website:** [Try the detector on the website](https://shehab6157-design.github.io/mcp-security-proxy/)
+
 A personal, on-demand red, blue and purple team lab project. It logs every tool call an
 AI agent makes through an MCP proxy, baselines each agent's normal behavior, flags
 anomalies, runs a lab-scoped red-team simulation against that baseline, scores
