@@ -144,12 +144,26 @@ class Browser:
             "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--disable-background-networking",
-            # Chrome asks a Google server what a form's fields mean as soon as
-            # a page has an input. Both locks refuse it, but it is Chrome's
-            # request and not the page's, and without this it lands in
-            # logs/door.jsonl and in every tasted button on a page with a form.
-            # The profile is thrown away, so autofill has nothing to offer here.
-            "--disable-features=AutofillServerCommunication",
+            # ONE --disable-features flag, because Chrome obeys only the last
+            # one given. Both of these were measured: with the door open and one
+            # page of the demo shop loaded for 60 seconds, lock two refused a
+            # request to clients2.google.com that no page asked for, and nothing
+            # else. NetworkTimeServiceQuerying is what makes that request;
+            # turning it off leaves the list empty and the page unchanged - same
+            # text, same two buttons, its one picture still loaded.
+            #
+            # AutofillServerCommunication was measured the same way: Chrome asks
+            # a Google server what a form's fields mean as soon as a page has an
+            # input, which landed in logs/door.jsonl and against every tasted
+            # button on a page with a form.
+            #
+            # Measured and NOT kept, because none of them took a host off that
+            # list: --disable-default-apps,
+            # --disable-client-side-phishing-detection,
+            # --disable-domain-reliability, --metrics-recording-only, --no-pings,
+            # --safebrowsing-disable-auto-update, and OptimizationHints,
+            # MediaRouter and Translate as features.
+            "--disable-features=AutofillServerCommunication,NetworkTimeServiceQuerying",
             "--disable-component-update",
             "--disable-sync",
             "--no-first-run",

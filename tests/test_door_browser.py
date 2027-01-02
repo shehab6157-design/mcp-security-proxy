@@ -237,3 +237,35 @@ def test_the_spki_flag_names_the_door_s_own_key(tmp_path, monkeypatch):
         for one in Browser(outlet_port=8800).flags()
         if one.startswith("--ignore-certificate-errors")
     ]
+
+
+def test_there_is_exactly_one_disable_features_flag():
+    """Chrome obeys only the last --disable-features it is given, so a second one
+    would silently undo the first."""
+    quiet = [
+        one for one in Browser(outlet_port=1).flags()
+        if one.startswith("--disable-features=")
+    ]
+    assert len(quiet) == 1, quiet
+    asked = quiet[0].partition("=")[2].split(",")
+    assert "AutofillServerCommunication" in asked
+    assert "NetworkTimeServiceQuerying" in asked
+
+
+def test_no_flag_is_carried_that_was_not_measured_to_earn_it():
+    """Measured with the door open and one page of the demo shop for 60 seconds:
+    none of these took a host off the list of what lock two refused, so none of
+    them is carried."""
+    flags = " ".join(Browser(outlet_port=1).flags())
+    for not_kept in (
+        "--disable-default-apps",
+        "--disable-client-side-phishing-detection",
+        "--disable-domain-reliability",
+        "--metrics-recording-only",
+        "--no-pings",
+        "--safebrowsing-disable-auto-update",
+        "OptimizationHints",
+        "MediaRouter",
+        "Translate",
+    ):
+        assert not_kept not in flags, not_kept

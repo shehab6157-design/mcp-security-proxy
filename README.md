@@ -166,6 +166,27 @@ start, `logs/door.jsonl` opens with a refused time check to `clients2.google.com
 refused tunnels to `www.google.com`, which the browser asks for before the agent has done
 anything at all.
 
+**What Chrome asks for that no page did.** Measured on this VM, with the door open and one
+page of the demo shop loaded for 60 seconds, listing every host lock two refused a tunnel or a
+plain request to:
+
+| | hosts refused that no page asked for |
+| --- | --- |
+| before | `clients2.google.com` (Chrome's network time check) |
+| after | *none* |
+
+One flag did it: `NetworkTimeServiceQuerying`, added to the **one**
+`--disable-features` flag the door passes - Chrome obeys only the last such flag, so there is
+never a second one. The page is unchanged by it: same text, same two buttons, its one picture
+still loaded.
+
+Measured and **not** kept, because none of them took a host off that list:
+`--disable-default-apps`, `--disable-client-side-phishing-detection`,
+`--disable-domain-reliability`, `--metrics-recording-only`, `--no-pings`,
+`--safebrowsing-disable-auto-update`, and `OptimizationHints`, `MediaRouter` and `Translate` as
+features. This matters beyond tidiness: a held line that no page asked for must not be counted
+against a button when part 3 starts reading these records.
+
 **How long a released read may wait.** Lock one releases every request a page asks for the
 moment it asks, but Chrome opens only six connections to a host and queues the rest - *after*
 the release. So a ticket for a read lives **120 seconds** and a ticket for anything else lives
