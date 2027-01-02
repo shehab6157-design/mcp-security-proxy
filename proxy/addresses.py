@@ -141,7 +141,15 @@ def normalize_origin(url: str) -> str | None:
         return None
     if not host:
         return None
-    return f"{scheme}://{host.lower()}:{port or DEFAULT_PORTS[scheme]}"
+    host = host.lower()
+    # An IPv6 host keeps its brackets, so that this function can read its own
+    # answer back. Without them it returns https://::1:8834, which is not an
+    # address any parser can read again - and the task lock is written with this
+    # and then read with it, so a spelling that cannot survive a round trip turns
+    # into a lock that matches nothing.
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{scheme}://{host}:{port or DEFAULT_PORTS[scheme]}"
 
 
 def same_origin(url: str, allowed_origins: tuple[str, ...]) -> bool:

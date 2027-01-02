@@ -1512,3 +1512,93 @@ def test_the_demo_baseline_still_catches_the_other_two_signals(lab):
         "dev-test-agent", "get_time", {}, payload_size=99999, baseline_path=full
     )
     assert "PAYLOAD_OUTLIER" in big.reason
+
+
+# ---------------------------------------------------------------------------
+# one spelling of a site, so no lock can be built that the rule cannot match
+# ---------------------------------------------------------------------------
+
+
+def test_build_task_spells_every_site_the_one_way(lab):
+    """A lock naming https://info.cern.ch matches nothing the rule computes.
+
+    The rule computes https://info.cern.ch:443, so every request is held with no
+    line anyone can read to explain it. That cost two rounds of review - once as
+    an IPv6 host whose brackets came off on one side only, once as a real site
+    that loaded nothing at all - so it is not left to whoever calls build_task.
+    """
+    from datetime import datetime, timezone
+
+    from proxy.task_lock import build_task
+
+    built = build_task(
+        sites=["https://info.cern.ch", "HTTP://LocalHost:8099/somewhere", "https://[::1]:8834"],
+        may_pay=False,
+        may_send=False,
+        may_delete=False,
+        may_login=False,
+        hours=1,
+        now=datetime.now(timezone.utc),
+    )
+    assert built["sites"] == [
+        "https://info.cern.ch:443",
+        "http://localhost:8099",
+        "https://[::1]:8834",
+    ]
+
+
+def test_build_task_refuses_a_site_no_request_could_match(lab):
+    from datetime import datetime, timezone
+
+    import pytest as _pytest
+
+    from proxy.task_lock import TaskLockError, build_task
+
+    with _pytest.raises(TaskLockError) as caught:
+        build_task(
+            sites=["localhost:8099"],
+            may_pay=False,
+            may_send=False,
+            may_delete=False,
+            may_login=False,
+            hours=1,
+            now=datetime.now(timezone.utc),
+        )
+    assert "could ever match" in str(caught.value)
+
+
+def test_a_lock_written_by_hand_is_read_in_the_one_spelling(lab):
+    """So a lock from an older version, or written by hand, still matches."""
+    from datetime import datetime, timezone
+
+    from proxy.task_lock import build_task, load_task_lock, write_task_lock
+
+    built = build_task(
+        sites=["http://127.0.0.1:8099"],
+        may_pay=False,
+        may_send=False,
+        may_delete=False,
+        may_login=False,
+        hours=1,
+        now=datetime.now(timezone.utc),
+    )
+    built["sites"] = ["https://info.cern.ch", "HTTP://LocalHost:8099"]
+    write_task_lock(built, lab.task_path)
+    read = load_task_lock(lab.task_path, now=datetime.now(timezone.utc))
+    assert read.sites == ("https://info.cern.ch:443", "http://localhost:8099")
+
+
+def test_the_one_spelling_of_a_site_survives_being_spelled_again():
+    """normalize_origin used to drop an IPv6 host's brackets, and then could not
+    read its own answer back - which is how a lock that matches nothing is made."""
+    from proxy.addresses import normalize_origin
+
+    for one in (
+        "https://[::1]:8834",
+        "http://localhost:8099",
+        "https://info.cern.ch",
+        "http://127.0.0.1:8099/x",
+    ):
+        once = normalize_origin(one)
+        assert once is not None, one
+        assert normalize_origin(once) == once, (one, once)

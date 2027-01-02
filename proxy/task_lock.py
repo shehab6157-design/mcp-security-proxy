@@ -280,6 +280,28 @@ def _verify_signature(task: dict[str, Any], signature: str) -> None:
 # --------------------------------------------------------------------------
 
 
+def _the_one_spelling(site: str) -> str:
+    """The one spelling of a site that both locks will match.
+
+    Through normalize_origin, always, and inside build_task rather than left to
+    whoever calls it: a lock naming https://info.cern.ch matches nothing the rule
+    computes, because the rule computes https://info.cern.ch:443, and then every
+    request is held with no line anyone can read to explain it. That cost two
+    rounds of review - once as an IPv6 host whose brackets came off on one side
+    only, once as a real site loading nothing at all - and writing it down did not
+    stop it happening twice.
+    """
+    from proxy.addresses import normalize_origin
+
+    spelled = normalize_origin(site)
+    if spelled is None:
+        raise TaskLockError(
+            f"{site!r} cannot be read as an http or https address, so no request "
+            "could ever match it"
+        )
+    return spelled
+
+
 def build_task(
     *,
     sites: list[str],
@@ -296,7 +318,7 @@ def build_task(
         "task_id": uuid.uuid4().hex,
         "created_at": now.isoformat(),
         "expires_at": expires.isoformat(),
-        "sites": list(sites),
+        "sites": [_the_one_spelling(one) for one in sites],
         "may_pay": bool(may_pay),
         "may_send": bool(may_send),
         "may_delete": bool(may_delete),
@@ -417,7 +439,9 @@ def load_task_lock(
         task_id=task["task_id"],
         created_at=task["created_at"],
         expires_at=task["expires_at"],
-        sites=tuple(task["sites"]),
+        # Spelled the one way on the way out too, so a lock written by an older
+        # version, or by hand, still matches what the rule computes.
+        sites=tuple(_the_one_spelling(one) for one in task["sites"]),
         may_pay=task["may_pay"],
         may_send=task["may_send"],
         may_delete=task["may_delete"],
