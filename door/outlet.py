@@ -73,6 +73,7 @@ CLOSE_SECONDS = 2.0
 # Why a request inside a tunnel was refused. A short fixed list, because a reason
 # is read by a person and an agent and must never be text a site chose.
 NO_TICKET = "lock one never released it"
+RAN_OUT = "its ticket ran out before the browser sent it"
 NOT_TRUSTED = "the certificate is not trusted"
 WRONG_NAME = "the certificate is not for this host name"
 BAD_DATES = "the certificate has expired or is not yet valid"
@@ -280,7 +281,11 @@ class Outlet:
                 await self._forward(connection, reader, writer, request)
                 return
 
-            self._held(method, target, "lock one never released it")
+            self._held(
+                method,
+                target,
+                RAN_OUT if self.tickets.ran_out(method, target) else NO_TICKET,
+            )
             await self._refuse(connection, writer)
         except asyncio.CancelledError:
             # close() cancelled it. The connection is going either way.
@@ -534,7 +539,11 @@ class Outlet:
                     return
 
                 if not self.tickets.spend(method, address):
-                    self._held(method, address, NO_TICKET)
+                    self._held(
+                        method,
+                        address,
+                        RAN_OUT if self.tickets.ran_out(method, address) else NO_TICKET,
+                    )
                     await self._refuse(talking, writer)
                     return
 

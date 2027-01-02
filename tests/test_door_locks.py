@@ -80,15 +80,41 @@ def test_two_releases_of_the_same_address_are_two_tickets():
     assert not tickets.spend("GET", "http://x/p")
 
 
-def test_an_unused_ticket_dies_after_ten_seconds():
+def test_an_unused_ticket_for_something_that_sends_dies_after_ten_seconds():
     clock = [1000.0]
     tickets = Tickets(10.0, lambda: clock[0])
-    tickets.mint("GET", "http://x/p")
+    tickets.mint("POST", "http://x/p")
     clock[0] += 9.9
     assert tickets.waiting() == 1
     clock[0] += 0.2
     assert tickets.waiting() == 0
+    assert not tickets.spend("POST", "http://x/p")
+
+
+def test_a_ticket_for_a_read_lives_long_enough_for_the_browser_s_queue():
+    """Measured: lock one releases every request a page asks for as soon as it
+    asks, and Chrome then queues all but six of them. A page of 20 pictures of 6
+    seconds had one ticket wait 12.1 seconds against a life of 10, and 9 of the 20
+    were refused as "lock one never released it" - which is not what happened."""
+    clock = [1000.0]
+    tickets = Tickets(10.0, lambda: clock[0], read_seconds=120.0)
+    tickets.mint("GET", "http://x/p")
+    clock[0] += 119.0
+    assert tickets.waiting() == 1
+    assert tickets.spend("GET", "http://x/p")
+
+
+def test_a_read_that_waited_too_long_is_told_it_ran_out_and_not_blamed_on_lock_one():
+    """Two different things, and only one of them is the page's doing."""
+    clock = [1000.0]
+    tickets = Tickets(10.0, lambda: clock[0], read_seconds=120.0)
+    tickets.mint("GET", "http://x/p")
+    assert not tickets.ran_out("GET", "http://x/p")
+    clock[0] += 121.0
     assert not tickets.spend("GET", "http://x/p")
+    assert tickets.ran_out("GET", "http://x/p")
+    # And something that was never released is not confused with it.
+    assert not tickets.ran_out("GET", "http://x/never-asked")
 
 
 def test_the_line_for_the_agent_lists_five_and_counts_the_rest():

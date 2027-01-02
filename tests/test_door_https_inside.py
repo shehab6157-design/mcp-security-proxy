@@ -16,6 +16,7 @@ import os
 import socket
 import ssl
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1087,3 +1088,125 @@ def test_a_machine_without_ipv6_is_found_by_binding_not_by_asking():
             probe.bind(("::1", 0))
         finally:
             probe.close()
+
+
+# ---------------------------------------------------------------------------
+# a page whose requests wait in the browser's own queue
+# ---------------------------------------------------------------------------
+
+
+def a_slow_site(certificate, host: str, how_many: int, slow: float, arrived: list):
+    """A page of pictures the server takes its time over."""
+    guard = threading.Lock()
+    pictures = "".join(f'<img src="/pic{one}.png" alt="">' for one in range(how_many))
+    page = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>slow</title>'
+        f"</head><body><p>loaded</p>{pictures}</body></html>"
+    ).encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            if self.path != "/":
+                time.sleep(slow)
+            with guard:
+                arrived.append(self.path)
+            what = page if self.path == "/" else (b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            self.send_header("content-length", str(len(what)))
+            self.end_headers()
+            self.wfile.write(what)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer((host, 0), Handler)
+    if certificate is not None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(certificate[0]), str(certificate[1]))
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    scheme = "https" if certificate is not None else "http"
+    return server, f"{scheme}://{host}:{server.server_address[1]}"
+
+
+HOW_MANY_PICTURES = 20
+HOW_SLOW = 4.0
+
+
+@pytest.mark.parametrize("over_https", [False, True])
+def test_every_picture_of_a_slow_page_arrives(tmp_path, over_https):
+    """Lock one releases everything a page asks for; Chrome then queues it.
+
+    Measured before the read's ticket was given a longer life: a page of 20
+    pictures of 6 seconds had 13 arrive and the rest refused as "lock one never
+    released it" - which is not what happened. One ticket had waited 12.1 seconds
+    against a life of 10, on http and on https alike.
+
+    Twenty pictures of four seconds is four waves of six connections, so the last
+    one is sent about twelve seconds after it was released: long enough to have
+    failed before, short enough to run here.
+    """
+    before = os.environ.get("CHROME")
+    before_testing = os.environ.get("DOOR_TESTING")
+    os.environ["CHROME"] = str(chrome_with_the_test_certificate(tmp_path))
+    os.environ["DOOR_TESTING"] = "1"
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    arrived: list = []
+    server, site = a_slow_site(
+        (chain, key) if over_https else None,
+        "localhost" if over_https else "127.0.0.1",
+        HOW_MANY_PICTURES,
+        HOW_SLOW,
+        arrived,
+    )
+    try:
+        with guard_home(tmp_path):
+            write_task_lock(
+                build_task(
+                    sites=[normalize_origin(site) or site],
+                    may_pay=False,
+                    may_send=False,
+                    may_delete=False,
+                    may_login=False,
+                    hours=2,
+                    now=datetime.now(timezone.utc),
+                ),
+                tmp_path / "task.yaml",
+            )
+
+            async def run():
+                notes = Notes()
+                config = {
+                    "browser": {
+                        **BROWSER["browser"],
+                        "extra_ca_file": str(authority),
+                    },
+                    "task_path": str(tmp_path / "task.yaml"),
+                }
+                async with tasting_door(config, notes) as door:
+                    assert not door.error, door.error
+                    copy = Copy(notes, site + "/")
+                    await copy.open(60.0)
+                    # Four waves of six, and room for the VM.
+                    for _ in range(400):
+                        await asyncio.sleep(0.25)
+                        if len({one for one in arrived if one != "/"}) >= HOW_MANY_PICTURES:
+                            break
+                    await copy.close()
+
+            asyncio.run(run())
+    finally:
+        server.shutdown()
+        for name, was in (("CHROME", before), ("DOOR_TESTING", before_testing)):
+            if was is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = was
+
+    pictures = {one for one in arrived if one != "/"}
+    assert len(pictures) == HOW_MANY_PICTURES, (
+        f"{len(pictures)} of {HOW_MANY_PICTURES} arrived: {sorted(pictures)}"
+    )

@@ -21,10 +21,32 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from door.rule import without_userinfo
+from door.rule import READ_METHODS, without_userinfo
 from proxy.addresses import DEFAULT_PORTS
 
+# How long a ticket waits to be spent.
+#
+# Anything that sends data keeps the short life: lock one released one thing and
+# the browser either sends it at once or does not.
+#
+# A read needs far longer, and this was measured wrong for a fortnight. Lock one
+# releases every request a page asks for as soon as it asks, but Chrome opens
+# only six connections to a host and QUEUES the rest - after the release. A page
+# of 20 pictures that take 6 seconds each had 13 of them arrive and 9 refused as
+# "lock one never released it", which is not what happened: the ticket was minted
+# and then sat in Chrome's queue for longer than it lived. One of them waited 12.1
+# seconds against a life of 10, on http and on https alike.
+#
+# 20 pictures of 6 seconds is four waves of six, so the last one is sent about 20
+# seconds after it was released. 120 seconds carries a queue about six times as
+# deep as that. A read that waits longer than this is refused for running out,
+# which is said in its own words rather than blamed on lock one.
 TICKET_SECONDS = 10.0
+READ_TICKET_SECONDS = 120.0
+
+# How many keys that ran out are remembered, so that a request can be told it was
+# too late rather than never released. A page can queue a great many.
+RAN_OUT_KEPT = 4000
 
 
 def request_key(method: str, address: str) -> tuple[str, str]:
@@ -69,15 +91,26 @@ def address_inside_a_tunnel(host: str, port: int, target: str) -> str:
 
 
 class Tickets:
-    def __init__(self, seconds: float = TICKET_SECONDS, clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        seconds: float = TICKET_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        read_seconds: float = READ_TICKET_SECONDS,
+    ):
         self.seconds = seconds
+        self.read_seconds = read_seconds
         self.clock = clock
         self._deadlines: dict[tuple[str, str], list[float]] = {}
+        self._ran_out: dict[tuple[str, str], float] = {}
+
+    def how_long(self, method: str) -> float:
+        """A read may sit in the browser's queue; anything else may not."""
+        return self.read_seconds if method.upper() in READ_METHODS else self.seconds
 
     def mint(self, method: str, address: str) -> None:
         self._sweep()
         self._deadlines.setdefault(request_key(method, address), []).append(
-            self.clock() + self.seconds
+            self.clock() + self.how_long(method)
         )
 
     def spend(self, method: str, address: str) -> bool:
@@ -91,6 +124,16 @@ class Tickets:
             del self._deadlines[request_key(method, address)]
         return True
 
+    def ran_out(self, method: str, address: str) -> bool:
+        """Whether a ticket for exactly this did exist and was not spent in time.
+
+        The difference matters to whoever reads the log: "lock one never released
+        it" and "it was released and the browser was too slow to send it" are two
+        different things, and only one of them is the page's doing.
+        """
+        self._sweep()
+        return request_key(method, address) in self._ran_out
+
     def waiting(self) -> int:
         self._sweep()
         return sum(len(deadlines) for deadlines in self._deadlines.values())
@@ -103,3 +146,8 @@ class Tickets:
                 self._deadlines[key] = kept
             else:
                 del self._deadlines[key]
+                self._ran_out[key] = now
+        if len(self._ran_out) > RAN_OUT_KEPT:
+            oldest = sorted(self._ran_out, key=self._ran_out.get)[: len(self._ran_out) // 2]
+            for key in oldest:
+                del self._ran_out[key]

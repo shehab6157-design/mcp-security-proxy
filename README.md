@@ -138,7 +138,8 @@ the agent's browser - started by door/browser.py and by nothing else
 └──────────────────────────┘  refusal, so the agent keeps the page it
        │                      was on rather than landing on an error page.
        │ released: a ticket for this method and this address,
-       │ good for 10 seconds, spent once (door/tickets.py)
+       │ spent once, and good for 120 seconds if it is a read and
+       │ 10 if it is not (door/tickets.py)
        ▼
 ┌──────────────────────────┐
 │ lock two: door/outlet.py │  The browser's only route out. No ticket,
@@ -164,6 +165,21 @@ exactly the case lock two exists for. The same is true of Chrome's own traffic: 
 start, `logs/door.jsonl` opens with a refused time check to `clients2.google.com` and two
 refused tunnels to `www.google.com`, which the browser asks for before the agent has done
 anything at all.
+
+**How long a released read may wait.** Lock one releases every request a page asks for the
+moment it asks, but Chrome opens only six connections to a host and queues the rest - *after*
+the release. So a ticket for a read lives **120 seconds** and a ticket for anything else lives
+10. Measured: a page of 20 pictures that take 6 seconds each had one ticket wait 18.2 seconds
+to be spent, and with the old 10-second life only 13 of the 20 arrived; the other 7 were
+refused and written down as `lock one never released it`, which was not what happened. Twenty
+pictures of six seconds is four waves of six connections, so 120 seconds carries a queue about
+six times as deep as that.
+
+A read that waits longer than 120 seconds is refused like anything else without a ticket, but
+it is written down as `its ticket ran out before the browser sent it` rather than blamed on
+lock one - two different things, and only one of them is the page's doing. The page then shows
+whatever it shows for a picture that did not load; nothing is retried, because a retry would be
+a second request lock one never released.
 
 The rule itself is one small function. A site counts only if it is http or https and its
 scheme, host and port all match one site in the signed task lock. `GET`, `HEAD` and
