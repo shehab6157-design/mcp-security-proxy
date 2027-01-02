@@ -66,3 +66,47 @@ Both are written now, and both hold, in `tests/test_door_https_inside.py`:
   custom header arrives as `OPTIONS` and then `GET`, with a ticket for each, so
   lock one does see the preflight. For a `PUT` the `OPTIONS` arrives and the `PUT`
   is held, because it sends data.
+
+## One real site on the internet, by hand
+
+Not in the suite: the suite must not need the internet. Run by hand with a task
+lock in a temporary guard home and **no** `extra_ca_file`, so the sites were
+checked against the system's trust store on their own certificates.
+
+| | `info.cern.ch` | `en.wikipedia.org/wiki/Honey_bee` |
+| --- | --- | --- |
+| loaded | yes | yes |
+| seconds | 1.2, 1.3, 2.2 | 2.4, 2.8, 3.2, 3.5 |
+| title | `http://info.cern.ch` | `Honey bee - Wikipedia` |
+| requests released | 2 | 25 |
+| requests refused | 3 | 21 to 22 |
+| pictures drawn | none on the page | 3 of 47 |
+
+What was refused, and why:
+
+- **`info.cern.ch`**: 3 tunnels to `www.google.com`, all `other site` at lock two.
+  Chrome preconnects to its default search engine on a real navigation; nothing of
+  the page was refused at all.
+- **`en.wikipedia.org`**: 18 `other site` at lock one, 3 `other site` at lock two,
+  and 1 `sends data` at lock one. By host: `thumb.wikimedia.org` 14,
+  `upload.wikimedia.org` 3, `www.google.com` 3, `auth.wikimedia.org` 1,
+  `en.wikipedia.org` 1. The article's pictures live on the wikimedia hosts, which
+  the task lock did not name, so 44 of the 47 did not draw - the page loads and
+  reads correctly without them. The one `sends data` is a POST the page makes to
+  its own site, held as any POST is.
+
+Two things this turned up that the local tests could not.
+
+**A task lock must be written the way `tools/lock_task.py` writes it.** The first
+attempts loaded nothing at all, and the fault was the probe's: `build_task`
+stores the sites it is handed verbatim, so a lock naming `https://info.cern.ch`
+never matches the `https://info.cern.ch:443` that `rule.decide` computes, and
+every request is held with no held line the tasting could show. The only thing
+that writes a real lock puts every site through `normalize_origin` first. This is
+the same trap the IPv6 host fell into.
+
+**`example.com` could not be tested.** It does not resolve on this machine - nor
+does `example.org` - while `en.wikipedia.org` and `info.cern.ch` do, so the
+resolver here answers for some public names and not others. The second site asked
+for was substituted with `info.cern.ch`, which is a plain site on no preload
+list.
