@@ -265,3 +265,9 @@ dispatched to something not on the list. This is process-level, convention-based
 scoping, not network-level enforcement. It stops this codebase from acting
 out-of-scope, but it is not a substitute for real firewall rules and segmentation around the
 lab VM(s) it targets.
+
+## License
+
+Copyright (c) 2026-2027 Shehab Shibli.
+
+This project is open source under the [GNU Affero General Public License v3.0](LICENSE). You may use it and change it. If you share your version, or let other people use your changed version over a network, you have to give them its full source code under the same license. If that does not work for your company, ask me about a separate license: shehab6157@gmail.com.
