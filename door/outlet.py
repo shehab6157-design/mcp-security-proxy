@@ -83,7 +83,10 @@ NOT_TRUSTED = "the certificate is not trusted"
 WRONG_NAME = "the certificate is not for this host name"
 BAD_DATES = "the certificate has expired or is not yet valid"
 NO_TLS = "the site would not start TLS"
-NO_KEY = "the browser did not accept the door's key"
+NO_KEY = "the browser answered the door's certificate with a TLS alert"
+NOTHING_SAID = "the tunnel was opened and closed with nothing said in it"
+NOT_TLS_AT_ALL = "what came down the tunnel was not TLS"
+NO_SITE = "the site could not be reached"
 AN_UPGRADE = "an upgrade inside a tunnel is never released"
 TOO_EARLY = "bytes arrived before the tunnel was answered"
 SHUT = "the tasting door is shut"
@@ -297,8 +300,12 @@ class Outlet:
         except asyncio.CancelledError:
             # close() cancelled it. The connection is going either way.
             pass
-        except (h11.ProtocolError, ConnectionError, asyncio.IncompleteReadError) as exc:
-            log.debug("outlet: %s", exc)
+        except (h11.ProtocolError, OSError, asyncio.IncompleteReadError) as exc:
+            # OSError and not ConnectionError: ssl.SSLError is an OSError but not
+            # a ConnectionError, so a client writing on a tunnel the door had
+            # already closed escaped this and Python printed "Unhandled exception
+            # in client_connected_cb" with a traceback.
+            log.debug("outlet: %s", type(exc).__name__)
         finally:
             self._open.discard(writer)
             if serving is not None:
@@ -430,6 +437,30 @@ class Outlet:
         return context
 
     @staticmethod
+    def _why_the_handshake_failed(exc: BaseException) -> str:
+        """One of the fixed reasons, and whether it is worth a warning.
+
+        Measured on Chrome 160.0.8195.19, and it is not what the obvious guess
+        would be: a Chrome told to accept a DIFFERENT key completes the TLS
+        handshake and only then judges the certificate, then closes with nothing
+        said. So a browser refusing the door's key does not show up here at all -
+        it shows up as NOTHING_SAID, on tunnel after tunnel, which is the signal
+        to look for. NO_KEY is kept for a client that really does answer with a
+        TLS alert; nothing this Chrome does produces one.
+
+        Measured, the three that do turn up here: a tunnel opened and closed with
+        nothing said gives ConnectionResetError with no reason at all; plain HTTP
+        where TLS is expected - which is what a ws:// address on an https port is -
+        gives SSLError HTTP_REQUEST; rubbish bytes give WRONG_VERSION_NUMBER.
+        """
+        reason = str(getattr(exc, "reason", "") or "")
+        if "ALERT" in reason.upper():
+            return NO_KEY
+        if isinstance(exc, ssl.SSLError):
+            return NOT_TLS_AT_ALL
+        return NOTHING_SAID
+
+    @staticmethod
     def _why_the_site_was_refused(exc: Exception) -> str:
         """One of the fixed reasons. Never the library's words, never the site's."""
         if isinstance(exc, ssl.SSLCertVerificationError):
@@ -452,7 +483,9 @@ class Outlet:
         except ssl.SSLError as exc:
             raise SiteRefused(self._why_the_site_was_refused(exc)) from None
         except (OSError, asyncio.TimeoutError):
-            raise SiteRefused(NO_TLS) from None
+            # A name that does not resolve, a refused connection, a timeout. The
+            # site said nothing about TLS because nothing reached it.
+            raise SiteRefused(NO_SITE) from None
         return Upstream(reader=reader, writer=writer)
 
     @staticmethod
@@ -515,20 +548,32 @@ class Outlet:
         try:
             await writer.start_tls(self._as_the_site(host))
         except (ssl.SSLError, OSError) as exc:
-            # A Chrome that stopped honouring the flag would otherwise look like
-            # a page that mysteriously will not load.
-            self._held("CONNECT", site, NO_KEY)
-            log.warning("the browser did not accept the door's key: %s", type(exc).__name__)
+            why = self._why_the_handshake_failed(exc)
+            self._held("CONNECT", site, why)
+            # Only the one that really is about the key is worth a warning; the
+            # other two are ordinary things a client does.
+            if why == NO_KEY:
+                log.warning("the browser refused the door's certificate")
             return
 
         talking = h11.Connection(h11.SERVER)
         upstream: Upstream | None = None
         self._inside_tunnels.add(writer)
         try:
+            said_something = False
             while True:
                 request = await self._read_request(talking, reader)
                 if request is None:
+                    if not said_something:
+                        # The handshake worked and the connection closed with no
+                        # request in it. Measured: this is what a Chrome told to
+                        # accept a different key looks like - it completes the
+                        # handshake, judges the certificate, and closes. Tunnel
+                        # after tunnel of this is the signal that the flag has
+                        # stopped being honoured.
+                        self._held("CONNECT", site, NOTHING_SAID)
                     return
+                said_something = True
                 method = request.method.decode("ascii")
                 target = request.target.decode("ascii", "replace")
 

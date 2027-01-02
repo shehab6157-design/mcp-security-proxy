@@ -138,6 +138,13 @@ def _outlet_scenario(lab, work, *, sites=None):
     """Run one coroutine against a live outlet, with a real task lock behind it."""
     live_task(lab, sites if sites is not None else ["http://127.0.0.1:1"])
     door = Door(door_config(lab))
+    # The same certificates a real door gives its outlet in start(). Without
+    # them an outlet refuses every tunnel, which is not the shape under test.
+    from door.keys import Certificates, door_tls_key
+    from proxy.task_lock import DOOR_TLS_KEY_NAME, guard_home
+
+    certificates = Certificates(door_tls_key(), guard_home() / DOOR_TLS_KEY_NAME)
+    door.outlet.certificates = certificates
     results: dict = {}
 
     async def scenario():
@@ -147,7 +154,10 @@ def _outlet_scenario(lab, work, *, sites=None):
         finally:
             await door.outlet.close()
 
-    anyio.run(scenario)
+    try:
+        anyio.run(scenario)
+    finally:
+        certificates.close()
     return results, door
 
 
@@ -225,7 +235,14 @@ def _connect(port: int, target: str, payload: bytes = b"") -> tuple[bytes, bytes
         return answer, echoed
 
 
-def test_a_tunnel_to_a_site_of_the_task_is_piped(lab):
+def test_a_tunnel_to_a_site_of_the_task_is_opened_and_then_read(lab):
+    """It used to be piped. Lock two is the end of it now.
+
+    The CONNECT is still answered, because the site is one the task names - but
+    what comes down the tunnel has to be TLS, and raw bytes are not echoed back
+    to anyone. That is the whole of the change: a tunnel to an allowed site is
+    opened and then read, not opened and then trusted.
+    """
     listener, echo_port = tcp_echo_server()
     site = f"https://127.0.0.1:{echo_port}"
 
@@ -239,9 +256,11 @@ def test_a_tunnel_to_a_site_of_the_task_is_piped(lab):
     finally:
         listener.close()
 
-    assert b" 200 " in results["answer"]
-    assert results["echoed"] == b"hello"
-    assert door.held == []
+    assert b" 200 " in results["answer"], results["answer"]
+    assert results["echoed"] == b"", "raw bytes were piped through"
+    assert [one.reason for one in door.held] == [
+        "what came down the tunnel was not TLS"
+    ], door.held
 
 
 def test_a_tunnel_to_another_site_is_refused(lab):

@@ -1375,3 +1375,151 @@ def test_a_plain_proxy_request_that_is_not_http_is_refused_before_any_ticket(tmp
     assert arrived == [], "it was sent on in plain text"
     assert [one[2] for one in held] == ["a plain proxy request must be http"]
     assert "dana-secret" not in " ".join(str(one) for one in held)
+
+
+# ---------------------------------------------------------------------------
+# reasons that say what happened
+# ---------------------------------------------------------------------------
+
+
+async def a_bare_tunnel(outlet_port: int, host: str, port: int, then) -> bytes:
+    """CONNECT, and then do whatever `then` does with the raw stream."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", outlet_port)
+    writer.write(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+    await writer.drain()
+    head = await reader.readuntil(b"\r\n\r\n")
+    if then is not None:
+        try:
+            await then(reader, writer)
+        except (ssl.SSLError, OSError):
+            pass
+    await asyncio.sleep(0.4)
+    try:
+        writer.close()
+    except OSError:
+        pass
+    return head
+
+
+def what_the_tunnel_was_told(tmp_path, then):
+    """One tunnel to an allowed site, and what the outlet wrote down about it."""
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    arrived: list = []
+    server, port = a_site((chain, key), "localhost", arrived, {})
+    site = f"https://localhost:{port}"
+    try:
+        with an_outlet(tmp_path, (site,), authority) as (outlet, _, held):
+
+            async def scenario():
+                where = await outlet.start()
+                await a_bare_tunnel(where, "localhost", port, then)
+                await outlet.close()
+
+            asyncio.run(scenario())
+            return [one[2] for one in held]
+    finally:
+        server.shutdown()
+
+
+def test_a_tunnel_that_says_nothing_is_not_blamed_on_the_key(tmp_path):
+    """Measured: this is also what a Chrome told to accept a different key does.
+
+    It completes the handshake, judges the certificate and closes with nothing
+    said - so a browser refusing the door's key never reaches the handshake's
+    error path at all, and calling every quiet tunnel a key problem said the
+    wrong thing about all three of these.
+    """
+
+    async def say_nothing(reader, writer):
+        writer.close()
+
+    assert what_the_tunnel_was_told(tmp_path, say_nothing) == [
+        "the tunnel was opened and closed with nothing said in it"
+    ]
+
+
+def test_plain_http_where_tls_is_expected_says_so(tmp_path):
+    """Which is what a ws:// address on an https port is."""
+
+    async def speak_plain_http(reader, writer):
+        writer.write(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.3)
+
+    assert what_the_tunnel_was_told(tmp_path, speak_plain_http) == [
+        "what came down the tunnel was not TLS"
+    ]
+
+
+def test_rubbish_bytes_say_so(tmp_path):
+    async def rubbish(reader, writer):
+        writer.write(bytes(range(256)) * 4)
+        await writer.drain()
+        await asyncio.sleep(0.3)
+
+    assert what_the_tunnel_was_told(tmp_path, rubbish) == [
+        "what came down the tunnel was not TLS"
+    ]
+
+
+def test_a_handshake_that_works_and_then_says_nothing_says_so(tmp_path):
+    """The shape a refused key really takes."""
+
+    async def handshake_then_nothing(reader, writer):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.set_alpn_protocols(["http/1.1"])
+        await writer.start_tls(context, server_hostname="localhost")
+        writer.close()
+
+    assert what_the_tunnel_was_told(tmp_path, handshake_then_nothing) == [
+        "the tunnel was opened and closed with nothing said in it"
+    ]
+
+
+def test_a_site_that_cannot_be_reached_at_all_says_so(tmp_path):
+    """Not "would not start TLS": nothing reached it to start anything."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        dead = probe.getsockname()[1]
+    site = f"https://localhost:{dead}"
+    with an_outlet(tmp_path, (site,), None) as (outlet, tickets, held):
+
+        async def scenario():
+            where = await outlet.start()
+            tickets.mint("GET", address_inside_a_tunnel("localhost", dead, "/ok"))
+            head, answers = await inside_a_tunnel(
+                where, "localhost", dead, [{"target": "/ok"}]
+            )
+            await outlet.close()
+            return answers
+
+        answers = asyncio.run(scenario())
+
+    assert answers and answers[0][0] == 403
+    assert [one[2] for one in held] == ["the site could not be reached"]
+
+
+def test_writing_on_a_tunnel_the_door_has_closed_prints_no_traceback(tmp_path, capfd):
+    """ssl.SSLError is an OSError but not a ConnectionError, so it escaped the
+    handler's except and Python printed "Unhandled exception in
+    client_connected_cb" with a traceback."""
+
+    async def handshake_then_write_after_the_close(reader, writer):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.set_alpn_protocols(["http/1.1"])
+        await writer.start_tls(context, server_hostname="localhost")
+        writer.write(b"GET /gone HTTP/1.1\r\nHost: x\r\n\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        for _ in range(4):
+            writer.write(b"X" * 2048)
+        await asyncio.sleep(0.2)
+
+    what_the_tunnel_was_told(tmp_path, handshake_then_write_after_the_close)
+    printed = capfd.readouterr()
+    assert "Unhandled exception" not in printed.err, printed.err
+    assert "Traceback" not in printed.err, printed.err
