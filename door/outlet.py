@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 
 import h11
 
-from door.tickets import address_inside_a_tunnel
+from door.tickets import address_inside_a_tunnel, authority_of_a_tunnel
 from door.rule import READ_METHODS
 from proxy.addresses import APPROVAL_PORT, DEFAULT_PORTS, normalize_origin
 
@@ -74,6 +74,11 @@ CLOSE_SECONDS = 2.0
 # is read by a person and an agent and must never be text a site chose.
 NO_TICKET = "lock one never released it"
 RAN_OUT = "its ticket ran out before the browser sent it"
+A_BAD_TARGET = "the request target inside the tunnel is not a path"
+FRAMED_TWICE = "the request says its length two different ways"
+A_BODY_ON_A_READ = "a read carried a body"
+NOT_PLAIN_HTTP = "a plain proxy request must be http"
+NO_CERTIFICATES = "this outlet cannot be the end of a tunnel"
 NOT_TRUSTED = "the certificate is not trusted"
 WRONG_NAME = "the certificate is not for this host name"
 BAD_DATES = "the certificate has expired or is not yet valid"
@@ -173,7 +178,6 @@ class Outlet:
         self._server: asyncio.AbstractServer | None = None
         # Both ends of every tunnel that is piping right now, so shut() can
         # close them. A tunnel removes itself when it ends.
-        self._tunnels: set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = set()
         # Every connection being served right now, so close() can end them
         # rather than wait for whoever is on the other end.
         self._open: set[asyncio.StreamWriter] = set()
@@ -195,13 +199,6 @@ class Outlet:
     def shut(self) -> None:
         """Let nothing out at all, and end what is already going out."""
         self.is_shut = True
-        for one, other in list(self._tunnels):
-            for writer in (one, other):
-                try:
-                    writer.close()
-                except (ConnectionError, OSError, RuntimeError):
-                    pass
-        self._tunnels.clear()
         for inner in list(self._inside_tunnels):
             try:
                 inner.close()
@@ -275,6 +272,16 @@ class Outlet:
 
             if method == "CONNECT":
                 await self._tunnel(connection, reader, writer, target)
+                return
+
+            # Before a ticket is spent. A plain proxy request names its own
+            # address, and _forward sends it on in plain text to the port in it:
+            # measured, "GET https://localhost:8853/plain?token=X" with a cookie
+            # and a valid ticket went to 8853 unencrypted, cookie and query and
+            # all. Anything that is not plain http belongs in a tunnel.
+            if not target.lower().startswith("http://"):
+                self._held(method, target, NOT_PLAIN_HTTP)
+                await self._refuse(connection, writer)
                 return
 
             if self.tickets.spend(method, target):
@@ -376,60 +383,31 @@ class Outlet:
             await self._refuse(connection, writer)
             return
 
-        if self.certificates is not None:
-            # Nothing is opened to the site here. Inside the tunnel a connection
-            # is made at the first RELEASED request, so a tunnel that carries
-            # only refused requests never touches the site at all.
-            writer.write(
-                connection.send(
-                    h11.Response(
-                        status_code=200, headers=[], reason=b"Connection Established"
-                    )
-                )
-            )
-            await writer.drain()
-            trailing, _ = connection.trailing_data
-            if trailing:
-                # start_tls cannot take bytes that have already arrived, and
-                # guessing what they were is not an option.
-                self._held("CONNECT", site, TOO_EARLY)
-                return
-            await self._inside(reader, writer, host, port, site)
-            return
-
-        try:
-            upstream_reader, upstream_writer = await asyncio.open_connection(
-                self._dialable(host), port
-            )
-        except OSError:
+        if self.certificates is None:
+            # There is no piping path any more. An outlet that cannot be the end
+            # of a tunnel refuses every tunnel: the old path let bytes through
+            # without a ticket and had no shut check, and nothing but a
+            # half-built outlet could reach it.
+            self._held("CONNECT", site, NO_CERTIFICATES)
             await self._refuse(connection, writer)
             return
 
+        # Nothing is opened to the site here. Inside the tunnel a connection is
+        # made at the first RELEASED request, so a tunnel that carries only
+        # refused requests never touches the site at all.
         writer.write(
             connection.send(
                 h11.Response(status_code=200, headers=[], reason=b"Connection Established")
             )
         )
         await writer.drain()
-
-        # h11 has handed the connection over; anything it had already buffered
-        # belongs to the tunnel.
         trailing, _ = connection.trailing_data
         if trailing:
-            upstream_writer.write(trailing)
-            await upstream_writer.drain()
-
-        both_ends = (writer, upstream_writer)
-        self._tunnels.add(both_ends)
-        try:
-            await asyncio.gather(
-                self._pipe(reader, upstream_writer),
-                self._pipe(upstream_reader, writer),
-                return_exceptions=True,
-            )
-        finally:
-            self._tunnels.discard(both_ends)
-        upstream_writer.close()
+            # start_tls cannot take bytes that have already arrived, and guessing
+            # what they were is not an option.
+            self._held("CONNECT", site, TOO_EARLY)
+            return
+        await self._inside(reader, writer, host, port, site)
 
     # -- inside a tunnel ----------------------------------------------------
 
@@ -485,6 +463,37 @@ class Outlet:
         return False
 
     @staticmethod
+    def _named(request: h11.Request, wanted: str) -> list[bytes]:
+        return [
+            value
+            for name, value in request.headers
+            if name.decode("ascii").lower() == wanted
+        ]
+
+    @classmethod
+    def _frames_itself_twice(cls, request: h11.Request) -> bool:
+        """Both a length and a chunked encoding.
+
+        A site that goes by the length then reads whatever follows it as a second
+        request - one the door never saw and never ticketed.
+        """
+        return bool(cls._named(request, "content-length")) and bool(
+            cls._named(request, "transfer-encoding")
+        )
+
+    @classmethod
+    def _carries_a_body(cls, request: h11.Request) -> bool:
+        if cls._named(request, "transfer-encoding"):
+            return True
+        for value in cls._named(request, "content-length"):
+            try:
+                if int(value) > 0:
+                    return True
+            except ValueError:
+                return True
+        return False
+
+    @staticmethod
     def _expects_to_continue(request: h11.Request) -> bool:
         for name, value in request.headers:
             if name.decode("ascii").lower() == "expect":
@@ -522,6 +531,31 @@ class Outlet:
                     return
                 method = request.method.decode("ascii")
                 target = request.target.decode("ascii", "replace")
+
+                # Before a ticket is so much as looked for. A target that is not
+                # a path is not a thing this can build an address from, and
+                # trying made it spend other people's tickets: measured,
+                # "@localhost:8822/hit/r9" inside a tunnel to localhost:8821
+                # spent a ticket minted for https://localhost:8822/hit/r9,
+                # because the key drops a user part, and went to 8821. "0/hit/r9b"
+                # spent one minted for port 88210. A "#" was sent on with the "#".
+                # The held line names the site alone, because there is no address
+                # here to name - it used to glue the two together.
+                if not target.startswith("/") or "#" in target:
+                    self._held(method, site, A_BAD_TARGET)
+                    await self._refuse(talking, writer)
+                    return
+
+                if self._frames_itself_twice(request):
+                    self._held(method, site, FRAMED_TWICE)
+                    await self._refuse(talking, writer)
+                    return
+
+                if method.upper() in READ_METHODS and self._carries_a_body(request):
+                    self._held(method, site, A_BODY_ON_A_READ)
+                    await self._refuse(talking, writer)
+                    return
+
                 address = address_inside_a_tunnel(host, port, target)
 
                 if self.is_shut:
@@ -578,7 +612,9 @@ class Outlet:
             if upstream is not None:
                 upstream.close()
 
-    async def _once_to_the_site(self, talking, reader, writer, request, upstream) -> str:
+    async def _once_to_the_site(
+        self, talking, reader, writer, request, upstream, host, port
+    ) -> str:
         """One attempt. 'done', 'stale' if nothing was answered, or 'broken'."""
         # transfer-encoding is hop-by-hop, and lock two is the next hop - but it
         # is also the only thing that says how the body is framed, and h11 will
@@ -587,8 +623,13 @@ class Outlet:
         headers = [
             (name.decode("ascii"), value.decode("latin-1"))
             for name, value in request.headers
-            if name.decode("ascii").lower() not in FRAMING_IS_NOT_HOP_BY_HOP
+            if name.decode("ascii").lower() not in FRAMING_IS_NOT_HOP_BY_HOP | {"host"}
         ]
+        # The Host the client sent is the client's to write, and measured: a
+        # request with Host: evil.example was sent on to the site with it. It is
+        # the tunnel's own host and port, spelled as the address rule spells them,
+        # which is what _forward has always done on http.
+        headers = [("host", authority_of_a_tunnel(host, port)), *headers]
         answered = False
         try:
             upstream.writer.write(
@@ -622,7 +663,9 @@ class Outlet:
             writer.write(talking.send(h11.InformationalResponse(status_code=100, headers=[])))
             await writer.drain()
 
-        how = await self._once_to_the_site(talking, reader, writer, request, upstream)
+        how = await self._once_to_the_site(
+            talking, reader, writer, request, upstream, host, port
+        )
         if how == "done":
             # Kept for the rest of this tunnel's life when it can be; a site that
             # closed after answering simply means the next request opens one.
@@ -638,27 +681,13 @@ class Outlet:
             again = await self._to_the_site(host, port)
         except SiteRefused:
             return None
-        how = await self._once_to_the_site(talking, reader, writer, request, again)
+        how = await self._once_to_the_site(
+            talking, reader, writer, request, again, host, port
+        )
         if how != "done":
             again.close()
             return None
         return again if again.ready_again() else KEEP_NOTHING
-
-    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            while True:
-                data = await reader.read(READ_SIZE)
-                if not data:
-                    break
-                writer.write(data)
-                await writer.drain()
-        except (ConnectionError, OSError):
-            pass
-        finally:
-            try:
-                writer.write_eof()
-            except (ConnectionError, OSError, RuntimeError):
-                pass
 
     # -- http ---------------------------------------------------------------
 

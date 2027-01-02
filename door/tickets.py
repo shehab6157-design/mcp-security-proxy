@@ -84,10 +84,20 @@ def address_inside_a_tunnel(host: str, port: int, target: str) -> str:
     brackets. Both are right: one is compared with the task lock, the other with
     a ticket.
     """
+    return f"https://{authority_of_a_tunnel(host, port)}{target}"
+
+
+def authority_of_a_tunnel(host: str, port: int) -> str:
+    """The host and port of a tunnel, as the address rule spells them.
+
+    Also what the Host header of a request inside it is set to: the one the
+    client sent is the client's to write, and a request sent on with
+    Host: evil.example is a request the site will answer as evil.example.
+    """
     where = host.lower()
     if port != DEFAULT_PORTS["https"]:
         where = f"{where}:{port}"
-    return f"https://{where}{target}"
+    return where
 
 
 class Tickets:

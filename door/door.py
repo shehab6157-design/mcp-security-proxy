@@ -212,14 +212,17 @@ class Door:
     # -- opening and closing ------------------------------------------------
 
     async def start(self) -> None:
+        # Before the outlet listens: an outlet with no certificates refuses every
+        # tunnel, and there is no reason to have a window in which it does.
+        key = door_tls_key()
+        self.certificates = Certificates(key, guard_home() / DOOR_TLS_KEY_NAME)
+        self.outlet.certificates = self.certificates
+
         port = await self.outlet.start()
         log.info("the door's outlet listens on 127.0.0.1:%d", port)
 
         # Started here, on the main thread, and nowhere else: the parent-death
         # signal follows the thread that forked.
-        key = door_tls_key()
-        self.certificates = Certificates(key, guard_home() / DOOR_TLS_KEY_NAME)
-        self.outlet.certificates = self.certificates
 
         self.browser = Browser(
             outlet_port=port,

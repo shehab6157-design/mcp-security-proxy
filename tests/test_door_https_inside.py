@@ -467,9 +467,10 @@ class ALock:
         self.sites = tuple(sites)
 
 
-def a_site(certificate, host: str, arrived: list, answers: dict):
+def a_site(certificate, host: str, arrived: list, answers: dict, hosts: list | None = None):
     """An https server that answers from a table and writes down what it got."""
     guard = threading.Lock()
+    told = hosts if hosts is not None else []
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -493,6 +494,7 @@ def a_site(certificate, host: str, arrived: list, answers: dict):
             body = self._read_the_body()
             with guard:
                 arrived.append((self.command, self.path, body))
+                told.append(self.headers.get("host", ""))
             how = answers.get(self.path, ("plain", b"ok"))
             kind, what = how[0], how[1]
             if kind == "no length":
@@ -648,7 +650,8 @@ def run_inside(tmp: Path, asking: list[dict], answers: dict | None = None, **how
         tmp, host, expired=how.get("expired", False), named=how.get("named")
     )
     arrived: list = []
-    server, port = a_site((chain, key), host, arrived, answers or {})
+    hosts: list = []
+    server, port = a_site((chain, key), host, arrived, answers or {}, hosts)
     site = f"https://{host}:{port}"
     outcome: dict = {}
     try:
@@ -675,6 +678,7 @@ def run_inside(tmp: Path, asking: list[dict], answers: dict | None = None, **how
     finally:
         server.shutdown()
     outcome["arrived"] = arrived
+    outcome["hosts"] = hosts
     outcome["site"] = site
     return outcome
 
@@ -1210,3 +1214,164 @@ def test_every_picture_of_a_slow_page_arrives(tmp_path, over_https):
     assert len(pictures) == HOW_MANY_PICTURES, (
         f"{len(pictures)} of {HOW_MANY_PICTURES} arrived: {sorted(pictures)}"
     )
+
+
+# ---------------------------------------------------------------------------
+# what lock two must not take on trust
+# ---------------------------------------------------------------------------
+#
+# Each of these was measured with a plain TLS client inside an allowed tunnel,
+# holding a valid ticket. A page cannot make Chrome send any of them; a program
+# that is not Chrome can.
+
+
+@pytest.mark.parametrize(
+    "target,reason",
+    [
+        ("@localhost:9/hit/r9", "the request target inside the tunnel is not a path"),
+        ("0/hit/r9b", "the request target inside the tunnel is not a path"),
+        ("/hit/r9#fragment", "the request target inside the tunnel is not a path"),
+        ("http://elsewhere.test/x", "the request target inside the tunnel is not a path"),
+        # A CONNECT inside a tunnel names an authority and not a path, so the
+        # same rule catches it whatever its method is.
+        ("localhost:9", "the request target inside the tunnel is not a path"),
+    ],
+)
+def test_a_target_that_is_not_a_path_is_refused_before_any_ticket(tmp_path, target, reason):
+    """It used to spend other people's tickets.
+
+    "@localhost:8822/hit/r9" inside a tunnel to localhost:8821 spent a ticket
+    minted for https://localhost:8822/hit/r9 - the key drops a user part - and
+    was sent to 8821. "0/hit/r9b" spent one minted for port 88210.
+    """
+    seen = run_inside(tmp_path, [{"target": target, "ticket": False}])
+    assert seen["answers"][0][0] == 403
+    assert seen["arrived"] == []
+    assert [one[2] for one in seen["held"]] == [reason]
+    # The held line names the site alone: there is no address here to name, and
+    # gluing the two together produced https://localhost:8821localhost:8822.
+    assert seen["held"][0][1] == seen["site"], seen["held"]
+
+
+def test_the_host_the_site_is_told_is_the_tunnel_s_own(tmp_path):
+    """Measured: a request with Host: evil.example was sent on with it."""
+    seen = run_inside(
+        tmp_path,
+        [{"target": "/ok", "headers": [("x-told-host", "see the site's record")]}],
+        {"/ok": ("plain", b"a read")},
+    )
+    assert seen["answers"][0][0] == 200
+    assert [path for _, path, _ in seen["arrived"]] == ["/ok"]
+    assert seen["hosts"] == [seen["site"].partition("://")[2]], seen["hosts"]
+
+
+def test_a_request_that_frames_itself_twice_is_refused(tmp_path):
+    """A length and a chunked encoding together: a site that goes by the length
+    reads whatever follows it as a second request, which no lock ever saw."""
+    seen = run_inside(
+        tmp_path,
+        [
+            {
+                "target": "/smuggle",
+                "method": "POST",
+                "body": b"0\r\n\r\nGET /hit/smuggled HTTP/1.1\r\nHost: x\r\n\r\n",
+                "headers": [("content-length", "6"), ("transfer-encoding", "chunked")],
+                "ticket": False,
+            }
+        ],
+    )
+    assert seen["answers"][0][0] == 403
+    assert seen["arrived"] == []
+    assert [one[2] for one in seen["held"]] == ["the request says its length two different ways"]
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
+def test_a_read_that_carries_a_body_is_refused(tmp_path, method):
+    seen = run_inside(
+        tmp_path,
+        [
+            {
+                "target": "/ok",
+                "method": method,
+                "body": b"GET /hit/smuggled HTTP/1.1\r\nHost: x\r\n\r\n",
+                "ticket": False,
+            }
+        ],
+    )
+    assert seen["answers"][0][0] == 403
+    assert seen["arrived"] == []
+    assert [one[2] for one in seen["held"]] == ["a read carried a body"]
+
+
+def test_an_outlet_that_cannot_end_a_tunnel_refuses_every_tunnel(tmp_path):
+    """The old piping path is gone. It let bytes through with no ticket and had
+    no shut check; only a half-built outlet could ever reach it."""
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    arrived: list = []
+    server, port = a_site((chain, key), "localhost", arrived, {})
+    site = f"https://localhost:{port}"
+    try:
+        with guard_home_only(tmp_path):
+            from door.outlet import Outlet
+            from door.tickets import Tickets
+
+            held: list = []
+            outlet = Outlet(
+                tickets=Tickets(),
+                read_lock=lambda: (ALock(site), None),
+                on_held=lambda method, address, where, reason: held.append(reason),
+                certificates=None,
+            )
+
+            async def scenario():
+                where = await outlet.start()
+                head, answers = await inside_a_tunnel(
+                    where, "localhost", port, [{"target": "/ok"}]
+                )
+                await outlet.close()
+                return head, answers
+
+            head, answers = asyncio.run(scenario())
+    finally:
+        server.shutdown()
+
+    assert head.startswith(b"HTTP/1.1 403"), head
+    assert answers == []
+    assert arrived == []
+    assert held == ["this outlet cannot be the end of a tunnel"]
+
+
+def test_a_plain_proxy_request_that_is_not_http_is_refused_before_any_ticket(tmp_path):
+    """Measured: "GET https://localhost:8853/plain?token=X" with a cookie and a
+    valid ticket was sent on by _forward in plain text to port 8853, cookie and
+    query and all."""
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    arrived: list = []
+    server, port = a_site((chain, key), "localhost", arrived, {})
+    site = f"https://localhost:{port}"
+    try:
+        with an_outlet(tmp_path, (site,), authority) as (outlet, tickets, held):
+
+            async def scenario():
+                where = await outlet.start()
+                # A ticket that really exists for exactly this.
+                tickets.mint("GET", f"{site}/plain?token=X")
+                reader, writer = await asyncio.open_connection("127.0.0.1", where)
+                writer.write(
+                    f"GET {site}/plain?token=X HTTP/1.1\r\nHost: localhost:{port}\r\n"
+                    "Cookie: session=dana-secret\r\n\r\n".encode()
+                )
+                await writer.drain()
+                head = await reader.readuntil(b"\r\n\r\n")
+                writer.close()
+                await outlet.close()
+                return head
+
+            head = asyncio.run(scenario())
+    finally:
+        server.shutdown()
+
+    assert head.startswith(b"HTTP/1.1 403"), head
+    assert arrived == [], "it was sent on in plain text"
+    assert [one[2] for one in held] == ["a plain proxy request must be http"]
+    assert "dana-secret" not in " ".join(str(one) for one in held)
