@@ -429,6 +429,38 @@ to 18.4 seconds before lock two read inside https, 15.6 to 16.5 after. Reading i
 tunnel costs a one-button tasting nothing measurable, and dropping the backstop pays for
 itself.
 
+### The switch in front of every click
+
+Part 2 tastes a page on its own. Part 3 puts a tasting in front of the clicks the agent
+asks for, and that is one key in the proxy's config file:
+
+```yaml
+taste_clicks: false      # config/browser_proxy_config.yaml
+```
+
+**With the switch off, or the key missing, nothing changes.** A `browser_click` is judged by
+the gate alone and stops at the approval page because `config/policy.yaml` lists it in
+`always_ask`, exactly as before. Only the value `true` turns the switch on: `"false"` in
+quotes, `1`, and a key that is not there are all off, because a config file that plainly
+means off must not read as on.
+
+With the switch on, every click stops at the approval page with a reason of its own, and a
+person still has the last word. What is built so far is the switch and that reason; the
+tasting is not called yet, so the reason is *the tasting has not looked at this click*. That
+sentence stays afterwards for the one case it will always describe: the tasting could not
+start at all, so the click asks a person and says why, and it is never answered with an
+error and never forwarded unasked.
+
+Two things the switch deliberately does not do:
+
+- It never turns a refusal into a question. `proxy/clicks.py` is handed the gate's own
+  decision and gives it straight back when that decision blocks. A tasting that could talk
+  the gate out of a block would be a way around every rule the gate has.
+- It does not take `browser_click` off the policy's `always_ask` list. The list stays, so a
+  click reaching the gate with the switch off still asks a person because of it. The cost is
+  one line of reasoning that never shows with the switch on; the cost the other way round is
+  a click forwarded with nobody asked, the first time this key is misspelled.
+
 ## What the door can read
 
 Lock two is the end of every https tunnel the task allows. That is what lets it ask for a

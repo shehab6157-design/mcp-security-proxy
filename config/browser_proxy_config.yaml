@@ -19,6 +19,14 @@ agent_id: browser-agent
 # call it is given is blocked with the reason.
 door: true
 
+# Part 3: the tasting in front of every click. With this false, or with the key
+# missing, nothing about this proxy changes - a click is judged by the gate and
+# stops at the approval page because config/policy.yaml lists browser_click in
+# always_ask, as it did before part 3 was started. With it true, every
+# browser_click is tasted in a closed copy first and still asks a person, and
+# the approval page says what the button does.
+taste_clicks: false
+
 browser:
   # This VM has apparmor_restrict_unprivileged_userns = 1, so the Chrome
   # sandbox cannot start here at all. With this true the door starts Chrome

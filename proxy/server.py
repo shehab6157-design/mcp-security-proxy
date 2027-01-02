@@ -52,6 +52,7 @@ from proxy import gate
 from proxy.addresses import APPROVAL_PORT
 from proxy.approval import TIMEOUT_SECONDS, ApprovalServer
 from proxy.audit_log import HashChainAuditLog
+from proxy.clicks import Clicks
 from proxy.extract import extract_reasoning_summary, extract_target_resource, payload_size
 from proxy.task_lock import TASK_LOCK_PATH, ensure_approval_token
 
@@ -137,6 +138,11 @@ async def run_proxy(config: dict[str, Any]) -> None:
     policy_path = config.get("policy_path", gate.POLICY_PATH)
     baseline_path = config.get("baseline_path", BASELINE_PATH)
     known_jobs_path = config.get("known_jobs_path", KNOWN_JOBS_PATH)
+
+    # The switch of part 3. Off, or absent, and this decides nothing: a click
+    # is judged by the gate alone, exactly as before. On, and every click stops
+    # at the approval page with a reason of the tasting's own.
+    clicks = Clicks.from_config(config)
 
     approvals = ApprovalServer(
         ensure_approval_token(),
@@ -261,6 +267,9 @@ async def run_proxy(config: dict[str, Any]) -> None:
                 known_jobs_path=known_jobs_path,
             )
             decided_by = "gate"
+
+            if clicks.mine(params.name):
+                decision, decided_by = await clicks.decide(decision, decided_by)
 
             if decision.action == gate.ASK:
                 decision, decided_by = await approvals.ask(
