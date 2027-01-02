@@ -207,11 +207,11 @@ doing.
 **How long a released read may wait.** Lock one releases every request a page asks for the
 moment it asks, but Chrome opens only six connections to a host and queues the rest - *after*
 the release. So a ticket for a read lives **120 seconds** and a ticket for anything else lives
-10. Measured: a page of 20 pictures that take 6 seconds each had one ticket wait 18.2 seconds
-to be spent, and with the old 10-second life only 13 of the 20 arrived; the other 7 were
-refused and written down as `lock one never released it`, which was not what happened. Twenty
-pictures of six seconds is four waves of six connections, so 120 seconds carries a queue about
-six times as deep as that.
+10. Measured: a page of 20 pictures that take 6 seconds each had one ticket wait 18.2 seconds to
+be spent, and with the old 10-second life only **12 of the 20** arrived - `pic12` to `pic19`
+were refused and written down as `lock one never released it`, which was not what happened.
+Twenty pictures of six seconds is four waves of six connections, so 120 seconds carries a queue
+about six times as deep as that.
 
 A read that waits longer than 120 seconds is refused like anything else without a ticket, but
 it is written down as `its ticket ran out before the browser sent it` rather than blamed on

@@ -94,8 +94,9 @@ def test_an_unused_ticket_for_something_that_sends_dies_after_ten_seconds():
 def test_a_ticket_for_a_read_lives_long_enough_for_the_browser_s_queue():
     """Measured: lock one releases every request a page asks for as soon as it
     asks, and Chrome then queues all but six of them. A page of 20 pictures of 6
-    seconds had one ticket wait 12.1 seconds against a life of 10, and 9 of the 20
-    were refused as "lock one never released it" - which is not what happened."""
+    seconds had one ticket wait 11.9 seconds against a life of 10, and 8 of the 20
+    - pic12 to pic19 - were refused as "lock one never released it", which is not
+    what happened."""
     clock = [1000.0]
     tickets = Tickets(10.0, lambda: clock[0], read_seconds=120.0)
     tickets.mint("GET", "http://x/p")

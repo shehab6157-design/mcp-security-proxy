@@ -29,17 +29,18 @@ from proxy.addresses import DEFAULT_PORTS
 # Anything that sends data keeps the short life: lock one released one thing and
 # the browser either sends it at once or does not.
 #
-# A read needs far longer, and this was measured wrong for a fortnight. Lock one
-# releases every request a page asks for as soon as it asks, but Chrome opens
-# only six connections to a host and QUEUES the rest - after the release. A page
-# of 20 pictures that take 6 seconds each had 13 of them arrive and 9 refused as
-# "lock one never released it", which is not what happened: the ticket was minted
-# and then sat in Chrome's queue for longer than it lived. One of them waited 12.1
-# seconds against a life of 10, on http and on https alike.
+# A read needs far longer, and the first two days of the door had this wrong.
+# Lock one releases every request a page asks for as soon as it asks, but Chrome
+# opens only six connections to a host and QUEUES the rest - after the release. A
+# page of 20 pictures that take 6 seconds each had 12 of them arrive and 8 refused
+# as "lock one never released it", which is not what happened: the ticket was
+# minted and then sat in Chrome's queue for longer than it lived. The refused ones
+# were pic12 to pic19, and a ticket waited 11.9 seconds against a life of 10, on
+# http and on https alike.
 #
 # 20 pictures of 6 seconds is four waves of six, so the last one is sent about 20
-# seconds after it was released. 120 seconds carries a queue about six times as
-# deep as that. A read that waits longer than this is refused for running out,
+# seconds after it was released - measured at 18.2. 120 seconds carries a queue
+# about six times as deep as that. A read that waits longer than this is refused for running out,
 # which is said in its own words rather than blamed on lock one.
 TICKET_SECONDS = 10.0
 READ_TICKET_SECONDS = 120.0
