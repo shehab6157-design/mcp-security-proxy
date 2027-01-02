@@ -187,6 +187,23 @@ Measured and **not** kept, because none of them took a host off that list:
 features. This matters beyond tidiness: a held line that no page asked for must not be counted
 against a button when part 3 starts reading these records.
 
+**On a real page there is a second one, and nothing found takes it away.** Loading
+`https://info.cern.ch/` through the door brings three tunnels to `www.google.com`, refused at
+lock two as `other site` - Chrome reaching for its default search engine:
+
+| | hosts refused on a real page load |
+| --- | --- |
+| before | `www.google.com` (3) |
+| with `PreconnectToSearch` disabled | `www.google.com` (3) |
+| and `SearchPrefetchServicePrefetching`, `PreconnectToSearchNonGoogle`, `OmniboxOnDeviceHeadSuggest` too | `www.google.com` (3) |
+
+So none of them is carried either. All three are bare `CONNECT`s that carry no request -
+preconnects - refused before any handshake is offered, so nothing of the browser's is read and
+nothing reaches Google. They stay in the log because a tunnel to a host the task does not name
+is a real thing the browser tried, and that is the same line that catches a page opening a
+socket to somewhere it should not. Part 3 has to treat them as what they are: not the button's
+doing.
+
 **How long a released read may wait.** Lock one releases every request a page asks for the
 moment it asks, but Chrome opens only six connections to a host and queues the rest - *after*
 the release. So a ticket for a read lives **120 seconds** and a ticket for anything else lives
