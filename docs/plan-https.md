@@ -53,10 +53,16 @@ https before.
 - **The plan was wrong about Chrome's own traffic.** It said lock two would read
   it. It does not: a tunnel to a host the task does not name is refused unread.
 
-## What the review asked that is not here
+## The two tests the note used to say were missing
 
-Two of the browser tests in the plan's list were not written: a redirect whose
-every hop takes its own ticket, and a preflighted request between two sites of
-the task, to learn whether lock one sees the `OPTIONS`. Both are about lock one's
-behaviour rather than lock two's, and neither is covered. They are the next
-thing to measure.
+Both are written now, and both hold, in `tests/test_door_https_inside.py`:
+
+- `test_every_hop_of_a_redirect_takes_a_ticket_of_its_own` - a read redirected
+  twice, ending on a second site of the task, arrives at all three addresses with
+  a ticket minted for each.
+- `test_a_redirect_to_a_site_outside_the_task_is_held_at_that_hop` - the first hop
+  arrives and the site outside the task receives nothing.
+- `test_lock_one_sees_the_preflight_between_two_sites_of_the_task` - a read with a
+  custom header arrives as `OPTIONS` and then `GET`, with a ticket for each, so
+  lock one does see the preflight. For a `PUT` the `OPTIONS` arrives and the `PUT`
+  is held, because it sends data.

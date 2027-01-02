@@ -1523,3 +1523,216 @@ def test_writing_on_a_tunnel_the_door_has_closed_prints_no_traceback(tmp_path, c
     printed = capfd.readouterr()
     assert "Unhandled exception" not in printed.err, printed.err
     assert "Traceback" not in printed.err, printed.err
+
+
+# ---------------------------------------------------------------------------
+# redirects, and a preflight between two sites of the task
+# ---------------------------------------------------------------------------
+
+
+def a_site_with_hops(certificate, host: str, arrived: list, redirects: dict, cors: bool):
+    """An https server that redirects, and answers a preflight if asked to."""
+    guard = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _record(self) -> None:
+            with guard:
+                arrived.append((self.command, self.path))
+
+        def _cors(self) -> None:
+            self.send_header("access-control-allow-origin", "*")
+            self.send_header("access-control-allow-headers", "x-custom")
+            self.send_header("access-control-allow-methods", "GET, PUT, OPTIONS")
+            self.send_header("access-control-max-age", "0")
+
+        def do_OPTIONS(self) -> None:
+            self._record()
+            self.send_response(204)
+            if cors:
+                self._cors()
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def _answer(self) -> None:
+            length = int(self.headers.get("content-length") or 0)
+            if length:
+                self.rfile.read(length)
+            self._record()
+            where = redirects.get(self.path)
+            if where:
+                self.send_response(302)
+                self.send_header("location", where)
+                self.send_header("content-length", "0")
+                self.end_headers()
+                return
+            body = PAGES.get(self.path, b"ok")
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            if cors:
+                self._cors()
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = _answer
+        do_PUT = _answer
+        do_POST = _answer
+
+        def log_message(self, *args) -> None:
+            pass
+
+    PAGES: dict = {}
+    server = ThreadingHTTPServer((host, 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(certificate[0]), str(certificate[1]))
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"https://{host}:{server.server_address[1]}", PAGES
+
+
+@contextmanager
+def three_https_sites(tmp_path, cors: bool = False):
+    """Two sites the task names and one it does not, on one certificate.
+
+    Each site's redirect table is handed back empty and mutable, so a test fills
+    it in once it knows the other sites' addresses.
+    """
+    before = os.environ.get("CHROME")
+    before_testing = os.environ.get("DOOR_TESTING")
+    os.environ["CHROME"] = str(chrome_with_the_test_certificate(tmp_path))
+    os.environ["DOOR_TESTING"] = "1"
+    chain, key, authority = a_certificate_chain(tmp_path, "localhost")
+    made: dict = {}
+    servers = []
+    try:
+        for name in ("one", "two", "outside"):
+            arrived: list = []
+            hops: dict = {}
+            server, where, pages = a_site_with_hops(
+                (chain, key), "localhost", arrived, hops, cors
+            )
+            servers.append(server)
+            made[name] = {
+                "where": where,
+                "pages": pages,
+                "hops": hops,
+                "arrived": arrived,
+            }
+        yield made, authority
+    finally:
+        for server in servers:
+            server.shutdown()
+        for name, was in (("CHROME", before), ("DOOR_TESTING", before_testing)):
+            if was is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = was
+
+
+def through_the_door(tmp_path, sites: list[str], authority: Path, url: str, seconds: float):
+    """Open one address through the agent's own rule, and count the tickets."""
+    minted: list = []
+    tunnels: list = []
+    with guard_home(tmp_path), watching_the_locks(minted, tunnels):
+        write_task_lock(
+            build_task(
+                sites=[normalize_origin(one) or one for one in sites],
+                may_pay=False,
+                may_send=False,
+                may_delete=False,
+                may_login=False,
+                hours=2,
+                now=datetime.now(timezone.utc),
+            ),
+            tmp_path / "task.yaml",
+        )
+
+        async def run():
+            notes = Notes()
+            config = {
+                "browser": {**BROWSER["browser"], "extra_ca_file": str(authority)},
+                "task_path": str(tmp_path / "task.yaml"),
+            }
+            async with tasting_door(config, notes) as door:
+                assert not door.error, door.error
+                copy = Copy(notes, url)
+                await copy.open(40.0)
+                await asyncio.sleep(seconds)
+                await copy.close()
+
+        asyncio.run(run())
+    return minted
+
+
+def test_every_hop_of_a_redirect_takes_a_ticket_of_its_own(tmp_path):
+    """A read redirected twice, ending on a second site of the task."""
+    with three_https_sites(tmp_path) as (made, authority):
+        one, two, outside = made["one"], made["two"], made["outside"]
+        one["hops"]["/go"] = one["where"] + "/second"
+        one["hops"]["/second"] = two["where"] + "/third"
+        minted = through_the_door(
+            tmp_path,
+            [one["where"], two["where"]],
+            authority,
+            one["where"] + "/go",
+            3.0,
+        )
+        got_one = [path for _, path in one["arrived"]]
+        got_two = [path for _, path in two["arrived"]]
+        assert "/go" in got_one and "/second" in got_one, got_one
+        assert "/third" in got_two, got_two
+        spelled = [address for _, address in minted]
+        for hop in ("/go", "/second", "/third"):
+            assert any(address.endswith(hop) for address in spelled), (hop, spelled)
+        assert outside["arrived"] == []
+
+
+def test_a_redirect_to_a_site_outside_the_task_is_held_at_that_hop(tmp_path):
+    with three_https_sites(tmp_path) as (made, authority):
+        one, two, outside = made["one"], made["two"], made["outside"]
+        one["hops"]["/out"] = outside["where"] + "/never"
+        through_the_door(
+            tmp_path,
+            [one["where"], two["where"]],
+            authority,
+            one["where"] + "/out",
+            3.0,
+        )
+        assert [path for _, path in one["arrived"]] == ["/out"], one["arrived"]
+        assert outside["arrived"] == [], "it reached the site outside the task"
+
+
+def test_lock_one_sees_the_preflight_between_two_sites_of_the_task(tmp_path):
+    """A read with a header Chrome must ask about first.
+
+    Whether lock one sees the OPTIONS at all decides whether a cross-site read
+    can work behind the door, so it is measured rather than assumed.
+    """
+    with three_https_sites(tmp_path, cors=True) as (made, authority):
+        one, two = made["one"], made["two"]
+        one["pages"]["/"] = (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>cors</title>'
+            "</head><body><p>loaded</p><script>"
+            f"fetch('{two['where']}/cors', {{headers: {{'x-custom': '1'}}}})"
+            ".catch(() => 0);"
+            f"setTimeout(() => fetch('{two['where']}/put', "
+            "{method: 'PUT', headers: {'x-custom': '1'}}).catch(() => 0), 700);"
+            "</script></body></html>"
+        ).encode("utf-8")
+        minted = through_the_door(
+            tmp_path, [one["where"], two["where"]], authority, one["where"] + "/", 4.0
+        )
+
+    asked = [(method, path) for method, path in two["arrived"]]
+    assert ("OPTIONS", "/cors") in asked, asked
+    assert ("GET", "/cors") in asked, asked
+    # Two tickets for the read: lock one does see the OPTIONS.
+    spelled = [(method, address) for method, address in minted]
+    assert ("OPTIONS", two["where"] + "/cors") in spelled, spelled
+    assert ("GET", two["where"] + "/cors") in spelled, spelled
+
+    # The PUT's preflight arrives; the PUT itself sends data, so it is held.
+    assert ("OPTIONS", "/put") in asked, asked
+    assert ("PUT", "/put") not in asked, "a PUT got out"
