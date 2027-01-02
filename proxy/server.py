@@ -52,7 +52,7 @@ from proxy import gate
 from proxy.addresses import APPROVAL_PORT
 from proxy.approval import TIMEOUT_SECONDS, ApprovalServer
 from proxy.audit_log import HashChainAuditLog
-from proxy.clicks import Clicks
+from proxy.clicks import THE_GUARD, Clicks, Looking
 from proxy.extract import extract_reasoning_summary, extract_target_resource, payload_size
 from proxy.task_lock import TASK_LOCK_PATH, ensure_approval_token
 
@@ -153,6 +153,9 @@ async def run_proxy(config: dict[str, Any]) -> None:
     # The door, once it is open. Held in a list because handle_call_tool is
     # defined before lifespan runs and has to see whatever lifespan put here.
     door_holder: list[Any] = [None]
+    # The downstream session, so the guard can ask the tool a question of its
+    # own. Same reason as door_holder: lifespan runs after this is defined.
+    session_holder: list[Any] = [None]
 
     def door_trouble() -> str | None:
         """The reason this proxy may forward nothing, or None if it may.
@@ -171,6 +174,41 @@ async def run_proxy(config: dict[str, Any]) -> None:
         if the_door.error:
             return "door: the door broke" if the_door.opened else "door: the door could not open"
         return None
+
+    def looking_for() -> Looking | None:
+        """The guard's own way of looking at a button, or None.
+
+        None when there is no browser to look with - no door, or a door that
+        broke. A click then asks a person and says that, rather than being
+        answered with a guess.
+        """
+        the_door = door_holder[0]
+        if the_door is None or the_door.error or not the_door.opened:
+            return None
+        downstream = session_holder[0]
+        if downstream is None:
+            return None
+
+        async def call_tool(name: str, tool_arguments: dict) -> Any:
+            """One call the guard makes itself, written down as the guard's.
+
+            Not the agent's: it never passed the gate as the agent's call, and
+            a reader of logs/calls.jsonl must be able to tell the two apart.
+            """
+            result = await downstream.call_tool(name, tool_arguments)
+            audit_log.append(
+                agent_id=agent_id,
+                tool_name=name,
+                target_resource=extract_target_resource(name, tool_arguments),
+                payload_size=payload_size(tool_arguments),
+                reasoning_summary="the guard's own look at the button",
+                decision=gate.ALLOW,
+                reason="the guard asks which button the agent named",
+                decided_by=THE_GUARD,
+            )
+            return result
+
+        return Looking(the_door, call_tool)
 
     @asynccontextmanager
     async def lifespan(_server: Server[ClientSession]):
@@ -204,7 +242,11 @@ async def run_proxy(config: dict[str, Any]) -> None:
                 async with ClientSession(down_read, down_write) as session:
                     await session.initialize()
                     log.info("downstream server initialized")
-                    yield session
+                    session_holder[0] = session
+                    try:
+                        yield session
+                    finally:
+                        session_holder[0] = None
 
     async def handle_list_tools(
         ctx: ServerRequestContext[ClientSession, Any],
@@ -268,8 +310,14 @@ async def run_proxy(config: dict[str, Any]) -> None:
             )
             decided_by = "gate"
 
+            looked_at = None
             if clicks.mine(params.name):
-                decision, decided_by = await clicks.decide(decision, decided_by)
+                decision, decided_by, looked_at = await clicks.decide(
+                    decision,
+                    decided_by,
+                    arguments=arguments,
+                    looking=looking_for(),
+                )
 
             if decision.action == gate.ASK:
                 decision, decided_by = await approvals.ask(
@@ -287,6 +335,16 @@ async def run_proxy(config: dict[str, Any]) -> None:
                     if broken is not None:
                         decision = gate.Decision(gate.BLOCK, broken)
                         decided_by = "door"
+                # And the page itself can change inside that minute. A person
+                # answered about one button; if the thing in that place is not
+                # measurably the same any more, the answer was about something
+                # else, so it is not carried over to this.
+                if decision.action != gate.BLOCK and looked_at is not None:
+                    looking = looking_for()
+                    changed = await looking.again(looked_at) if looking else None
+                    if changed is not None:
+                        decision = gate.Decision(gate.BLOCK, changed)
+                        decided_by = THE_GUARD
 
         entry = audit_log.append(
             agent_id=agent_id,

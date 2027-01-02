@@ -461,6 +461,90 @@ Two things the switch deliberately does not do:
   one line of reasoning that never shows with the switch on; the cost the other way round is
   a click forwarded with nobody asked, the first time this key is misspelled.
 
+### Which button, without running anything in the agent's page
+
+With the switch on, the guard has to know which thing the agent is about to press before it
+can say anything useful about it. The agent names it with a `ref` - `e3` - which is
+`@playwright/mcp`'s own bookkeeping and means nothing to the browser. So the guard asks the
+tool exactly one question, and checks the answer against the browser itself.
+
+**The question.** `browser_snapshot` with `target` set to that ref and `boxes` true. The
+answer is one line:
+
+```
+- button "Press me" [ref=e3] [box=40,25,72,21]
+```
+
+Measured here: 11 to 62 ms. The guard's own calls are written to `logs/calls.jsonl` with
+`decided_by: "guard"`, so a call of the guard's never reads as one of the agent's, and the
+agent's `allowed_tools` is unchanged.
+
+**The answer is text a page may have written.** A page can put `[ref=e5]` and
+`[box=1,2,3,4]` inside a button's own text, and the tool prints them inside the quotes,
+where they look exactly like the real thing:
+
+```
+- button "Press [ref=e5] me [box=1,2,3,4]" [ref=e4] [box=116,25,203,21]
+```
+
+So nothing searches that line for `[ref=`. The quoted name is read first, as a quoted string
+with `\"` escapes - measured: a button reading `a "quoted" name` comes back as
+`"a \"quoted\" name"` - and only what is left after its closing quote is read as
+attributes. A div with a listener puts its text *after* a colon instead, and the attributes
+still come first, so the first box on the line is the real one and the first is the one
+taken. The attributes are scanned rather than counted off: a link carries `[cursor=pointer]`
+between its ref and its box.
+
+**One trap, measured.** A snapshot with a `target` **replaces the tool's stored snapshot
+with that one element's subtree**, and every other ref the agent holds stops resolving -
+`Error: Ref e7 not found in the current page snapshot`. A plain snapshot puts the whole page
+back. So the guard always takes one afterwards, in a `finally`: its question must not cost
+the agent its page.
+
+**Everything that is checked comes from the browser.** One call over the door's own
+connection - `DOMSnapshot.captureSnapshot` - carries every box, the scroll offset, the
+parent of every node, each `backendNodeId`, the attributes, which nodes are inside an open
+shadow root, whether the browser itself calls a node clickable, and one entry per frame
+document. **1 ms** here for a small page, against 1 ms for `DOM.getDocument` with depth -1
+and pierce true, and no command per node. No script of the guard's runs in the agent's page
+at any point, so a page that has rewritten its own JS globals changes nothing about this.
+
+**The one piece of arithmetic.** The tool's box comes from `Element.getBoundingClientRect`
+and is window-relative; `DOMSnapshot`'s bounds are document-relative. Measured with the page
+scrolled 1563 px down: the browser puts the button at y 925 and the tool prints y -638, and
+925 - 1563 = -638. So the scroll offset comes **off** the browser's number, it does not go
+on. The tool prints whole numbers - a button the browser measures at 72.3 px wide comes back
+as 72 - so boxes are matched to within 1.5 px, which covers that rounding with nothing to
+spare for a second element.
+
+**When it asks a person instead of answering.** Each of these is a fixed sentence, and none
+of them is an error to the agent or a click let through:
+
+- the press is not one plain left click. `browser_click` takes `doubleClick`, `button` and
+  `modifiers`, and a tasting presses once with the left button and nothing held down, so
+  anything else was not the press that was measured. Checked before the browser is touched;
+- the tool could not resolve the ref at all;
+- the answer does not name exactly one element, or names a different one;
+- nothing on the page is where the tool says the button is;
+- **more than one thing is** - a button under a label, a link inside a span of the same size.
+  Which one a press belongs to is then a guess;
+- the button is inside a frame of the page;
+- there is no browser to look with: no door, or a door that broke.
+
+**And again before the click is forwarded.** A person can take a minute, and a page can put
+a different button in that place inside it. After Approve the guard looks once more, and
+compares the place, the tag, the words and the address it shows. Any difference and the
+click is **refused**, not asked again: the person answered about one button, and what is
+there is not it. The box is deliberately left out of that comparison - a page that scrolls
+by a pixel would fail a box check without anything about the button having changed.
+
+Three places where this was built differently from what the review asked, each for a
+measured reason: `DOMSnapshot.captureSnapshot` instead of `DOM.querySelectorAll` plus a
+`DOM.getBoxModel` per node, because one call answers more for less; "the button is in a
+frame" instead of "the page has a frame", because almost every real page has one somewhere
+and that is not a reason to stop; and `browser_evaluate`, which the plan wanted to avoid and
+the review ruled out, turned out not to be needed for any part of this.
+
 ## What the door can read
 
 Lock two is the end of every https tunnel the task allows. That is what lets it ask for a
