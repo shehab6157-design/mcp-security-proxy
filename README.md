@@ -642,7 +642,8 @@ itself:
   3. Until then the door still lets this request out, and it is still tested as open in
   `tests/test_door_cases.py`. What changed is that it is no longer invisible.
 
-- **On an https site of the task, the way out is closed.** This limit used to read: a
+- **On an https site of the task, the ways out measured here are closed.** This limit used to
+  read: a
   WebSocket to the task's own https site gets out, because `Fetch` never sees one and lock two
   judged a `CONNECT` by its host name and then piped bytes. Reads lock one could not see - a
   prerender, a service worker's update check - reached that site the same way. And a window, a
@@ -665,8 +666,17 @@ itself:
 - **HTTP/1.1 only inside a tunnel.** Lock two offers only `http/1.1` in ALPN, on both sides, so
   a site that is HTTP/2-only is refused. HTTP/2 inside the tunnel would mean framing, streams
   and HPACK - a parser written by hand, which is the one thing the http side has always avoided
-  by using `h11`. QUIC and HTTP/3 never arise: they are UDP, and the two WebRTC flags already
-  stop non-proxied UDP.
+  by using `h11`.
+
+  **QUIC and HTTP/3, measured rather than reasoned about.** An earlier version of this said the
+  two WebRTC flags stop them; that was wrong, those flags are about WebRTC and nothing else.
+  What was measured on this Chrome, with a page behind the door opening a `WebTransport` to its
+  own site and to another site: both said `Opening handshake failed.`, and a UDP socket watching
+  each of those two ports received **0 datagrams**. `WebTransport` is present in that Chrome -
+  `typeof WebTransport` is `function` - so it was refused rather than missing. The mechanism is
+  almost certainly that Chrome does not speak QUIC through an HTTP proxy and there is no
+  `Alt-Svc` to send it there; what is measured is the two failed handshakes and the absent
+  datagrams, not the mechanism.
 
 - **A WebSocket does not work behind the door at all.** Lock one cannot see one, so it never
   mints a ticket for one, so lock two refuses every upgrade - on https now as on http. A site
@@ -744,7 +754,7 @@ itself:
 
 - **A press that waits even a moment cannot be told from what the page does by itself.** The
   clock is paused for the press, which is what keeps a press that acts at once on the near side
-  of it and safe from being taken out as the page's own doing. A press that acts through
+  of it, where the page's own doing is never taken out of it. A press that acts through
   `setTimeout 0` cannot run until the clock is wound on, and by then its request is on the far
   side of it: measured, a button that pays `amount=499` to the same address and field name the
   page itself polls reads `Nothing left the page beyond what this page also does by itself`,
@@ -847,7 +857,7 @@ itself:
   it's a generated stub listing the argument keys. Both are documented in the code
   as best-effort, and the detector doesn't (and shouldn't) trust either one blindly.
 
-- **Business-logic judgment isn't solved.** `config/known_jobs.yaml` suppression
+- **Business-logic judgment is not something this does.** `config/known_jobs.yaml` suppression
   only handles patterns a human has explicitly documented in advance (specific
   agent, tool, hour window and payload range). It does not, and isn't intended to,
   make any general judgment about whether a novel action is legitimate. An
