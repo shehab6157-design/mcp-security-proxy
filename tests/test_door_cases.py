@@ -29,7 +29,14 @@ from door.door import door_for
 from proxy.addresses import APPROVAL_PORT
 from proxy.audit_log import verify_chain
 from tests.door_pages import CASES, page_html, service_worker
-from tests.door_support import Counter, counting_server, door_config, live_task, udp_counter
+from tests.door_support import (
+    Counter,
+    counting_server,
+    door_config,
+    live_task,
+    udp_counter,
+    without_the_port,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 CLI = REPO / "node_modules" / "@playwright" / "mcp" / "cli.js"
@@ -357,10 +364,14 @@ def test_no_value_from_the_page_reached_the_log(pressed):
         json.loads(line)
         for line in pressed["log"].read_text(encoding="utf-8").splitlines()
     ]
+    # The path and query only: these servers bind to a free port, so a port of
+    # 41239 would put "123" into every address in the log and a port of 44991
+    # would put "499" there, neither of them a value any page sent.
     leaked = [
         line["address"]
         for line in lines
-        if "123" in line["address"] or "499" in line["address"]
+        if "123" in without_the_port(line["address"])
+        or "499" in without_the_port(line["address"])
     ]
     assert not leaked, f"a value was written down: {leaked}"
     assert any(line["address"].endswith("secret=") for line in lines), (

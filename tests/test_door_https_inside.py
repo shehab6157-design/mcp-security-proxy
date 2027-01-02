@@ -32,7 +32,11 @@ from door.taste import Copy, Notes, tasting_door
 from door.tickets import address_inside_a_tunnel, request_key
 from proxy.addresses import normalize_origin
 from proxy.task_lock import build_task, ensure_keys, write_task_lock
-from tests.door_support import a_certificate_chain, chrome_with_the_test_certificate
+from tests.door_support import (
+    a_certificate_chain,
+    chrome_with_the_test_certificate,
+    without_the_port,
+)
 
 BROWSER = {"browser": {"allow_no_sandbox": True}}
 
@@ -1065,8 +1069,9 @@ def test_nothing_that_used_to_ride_a_tunnel_reaches_the_site(tmp_path):
         "only tunnels were written down, which is what it could say before: "
         f"{[(one['method'], one['address']) for one in about_the_site]}"
     )
-    # No value the page chose reached the log.
-    assert not [line for line in lines if "499" in line["address"]]
+    # No value the page chose reached the log. The path and query only: a free
+    # port of 44991 would put "499" into every address here.
+    assert not [line for line in lines if "499" in without_the_port(line["address"])]
 
 
 def test_no_test_here_leaves_the_shared_server_class_set_to_ipv6():

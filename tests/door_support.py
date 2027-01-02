@@ -427,6 +427,20 @@ def a_certificate_chain(
     return chain, key, ca
 
 
+def without_the_port(address: str) -> str:
+    """An address with the host and port taken out of it.
+
+    For a test that asks whether a value the page chose reached a log. The
+    servers here bind to a free port, so a run that draws 41239 puts "123" into
+    every address and a run that draws 44991 puts "499" there - neither of which
+    is a value any page sent. Measured as a real failure twice: once on a port,
+    once inside a 64-character hash.
+    """
+    rest = address.partition("://")[2]
+    cut = rest.find("/")
+    return rest[cut:] if cut >= 0 else ""
+
+
 def live_task(lab, sites: list[str]) -> None:
     """A task lock the door can really use: see Lab.write_live_task."""
     lab.write_live_task(sites=sites)

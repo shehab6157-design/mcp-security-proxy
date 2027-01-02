@@ -28,7 +28,14 @@ from door.door import HELD_KEPT, CdpError, Door, door_for, held_summary
 from door.outlet import Held, Outlet
 from door.tickets import Tickets
 from proxy.audit_log import verify_chain
-from tests.door_support import Counter, counting_server, door_config, live_task, tcp_echo_server
+from tests.door_support import (
+    Counter,
+    counting_server,
+    door_config,
+    live_task,
+    tcp_echo_server,
+    without_the_port,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -199,7 +206,10 @@ def test_lock_two_writes_the_refusal_down(lab):
     async def work(door, port, results):
         def get():
             with httpx.Client(proxy=f"http://127.0.0.1:{port}", timeout=10) as client:
-                return client.get(good + "/p?token=abc")
+                # Not hex: every line of the log carries two 64-character
+                # hashes, and "abc" turned up inside one of them as "babc4" -
+                # about once in a hundred runs.
+                return client.get(good + "/p?token=zz-not-hex-zz")
 
         await anyio.to_thread.run_sync(get)
 
@@ -213,7 +223,7 @@ def test_lock_two_writes_the_refusal_down(lab):
     # be refused twice, which is the right answer and not this test's claim.
     assert lines and {line["lock"] for line in lines} == {"two"}
     assert [line for line in lines if line["address"].endswith("/p?token=")]
-    assert "abc" not in (lab.root / "door.jsonl").read_text()
+    assert "zz-not-hex-zz" not in (lab.root / "door.jsonl").read_text()
     assert verify_chain(lab.root / "door.jsonl")[0] is True
 
 
@@ -365,7 +375,13 @@ def test_a_real_page_gets_its_reads_and_nothing_else(lab):
 
     lines = [json.loads(line) for line in (lab.root / "door.jsonl").read_text().splitlines()]
     addresses = [line["address"] for line in lines]
-    assert not [one for one in addresses if "499" in one or "123" in one], "a value reached the log"
+    # The path and query only: a free port of 44991 would put "499" into every
+    # address here and 41239 would put "123" there.
+    assert not [
+        one
+        for one in addresses
+        if "499" in without_the_port(one) or "123" in without_the_port(one)
+    ], "a value reached the log"
     assert f"{other}/pic?secret=" in addresses, "the name is kept, the value is not"
     assert verify_chain(lab.root / "door.jsonl")[0] is True
 
@@ -598,3 +614,22 @@ def test_the_shipped_policy_allows_none_of_the_three_dangerous_tools():
     for name, settings in (shipped.get("agents") or {}).items():
         allowed = set(settings.get("allowed_tools") or [])
         assert not (allowed & forbidden), f"{name} is allowed {sorted(allowed & forbidden)}"
+
+
+def test_a_log_search_for_a_short_value_looks_past_the_port():
+    """Two tests have now failed on a value no page sent.
+
+    One searched a whole log line for "abc" and found it inside a 64-character
+    hash, as "babc4", about once in a hundred runs. Others searched an address
+    for "123" or "499", which a free port supplies on its own - 41239 and 44991.
+    """
+    from tests.door_support import without_the_port
+
+    assert without_the_port("http://127.0.0.1:41239/pay") == "/pay"
+    assert "123" not in without_the_port("http://127.0.0.1:41239/pay")
+    assert "499" not in without_the_port("https://localhost:44991/ok")
+    # And a value that really is in the path or the query is still found.
+    assert "499" in without_the_port("http://127.0.0.1:41239/pay?amount=499")
+    assert "123" in without_the_port("http://127.0.0.1:8099/pic?secret=123")
+    # An address with no path at all has nothing to search.
+    assert without_the_port("https://127.0.0.1:443") == ""
